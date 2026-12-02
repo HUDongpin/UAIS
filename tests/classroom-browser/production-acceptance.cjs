@@ -16,13 +16,16 @@ const run = restoreRun || process.env.UAIS_PILOT_RUN_ID || crypto.randomBytes(6)
 const dir = path.join(os.tmpdir(),"uais-pilot-" + run);
 const report = path.join(dir,"state.json");
 let step = "arguments", substep = "inputs", lock, browser, state, lastHttp, lastUi, lastReason, retryAfter, ownerActor;
+const pageStudents=new WeakMap();
+const pageNetwork=new WeakMap();
+let authAttempt;
 let diagnosticPage, diagnosticStudent=0, authExchange="none", lastExchange="none", verifiedRestore=false;
 function pagePath(value) {
   const pathname = new URL(value,origin).pathname;
   return ["/login","/first-login","/teaching","/courses","/student-dashboard","/learning","/learning/classroom"].includes(pathname)
     ? pathname : pathname.startsWith("/teaching/") ? "/teaching/[resource]" : "other";
 }
-function mark(label,page,student=diagnosticStudent) {
+function mark(label,page,student=pageStudents.get(page)??diagnosticStudent) {
   substep=label;diagnosticPage=page;diagnosticStudent=student;
   lastHttp=undefined;lastReason=undefined;lastExchange="none";retryAfter=undefined;
   const route=page&&!page.isClosed()?pagePath(page.url()):"none";
@@ -143,6 +146,13 @@ async function context(phone=false){
   const c=await browser.newContext({baseURL:origin,locale:"zh-CN",viewport:phone?{width:390,height:844}:{width:1440,height:1000},serviceWorkers:"block",ignoreHTTPSErrors:false,acceptDownloads:false});
   // Match the successful classroom rehearsal; this only sets the language preference.
   await c.addCookies([{name:"uais-locale",value:"zh-CN",url:origin}]);
+  c.on("page", page=>{
+    const counts={scriptOk:0,scriptHttpError:0,scriptFailed:0,runtimeErrors:0};
+    pageNetwork.set(page,counts);
+    page.on("pageerror",()=>{counts.runtimeErrors++;});
+    page.on("response",r=>{if(r.request().resourceType()==="script") {if(r.status()>=400)counts.scriptHttpError++;else counts.scriptOk++;}});
+    page.on("requestfailed",r=>{if(r.resourceType()==="script")counts.scriptFailed++;});
+  });
   c.setDefaultTimeout(20000);
   await c.route("**/*",async route=>{
     const req=route.request(),u=new URL(req.url());
@@ -170,18 +180,91 @@ async function context(phone=false){
   });
   return c;
 }
+// Inspect handlers and controlled-field state only as booleans. No input value
+// ever crosses this diagnostic boundary. React attaches these props when it
+// binds events to the actual form and its inputs during hydration.
+function authFormState({kind,filled}) {
+  const marker=kind==="login"?'input[autocomplete="username"]':'input[autocomplete="new-password"]';
+  const form=document.querySelector(marker)?.form;
+  const props=node=>node && node[Object.keys(node).find(key=>key.startsWith("__reactProps$"))];
+  if(!form || typeof props(form)?.onSubmit!=="function")return false;
+  const inputs=[...form.querySelectorAll("input")].filter(el=>["username","current-password","new-password"].includes(el.autocomplete));
+  if(inputs.length!==2 || inputs.some(el=>typeof props(el)?.onChange!=="function"))return false;
+  return !filled || (form.checkValidity() && inputs.every(el=>el.value.length>0 && props(el).value===el.value) &&
+    (kind==="login" || inputs[0].value===inputs[1].value));
+}
+async function readyAuth(page,kind,filled=false){
+  await page.waitForFunction(authFormState,{kind,filled},{timeout:35000});
+}
+function bounded(promise,ms,fallback) {
+  let timer;
+  return Promise.race([promise,new Promise(resolve=>{timer=setTimeout(()=>resolve(fallback),ms);})]).finally(()=>clearTimeout(timer));
+}
+async function submitHydratedAuth(page,kind,label) {
+  const endpoint=kind==="login"?"/api/auth/app-session":"/api/auth/first-password";
+  let observed,notify;
+  const started=new Promise(ok=>{notify=ok;});
+  authAttempt={kind,clicks:0,requests:0,response:"none"};
+  const watch=req=>{
+    const u=new URL(req.url());
+    if(u.origin!==origin || u.pathname!==endpoint || req.method()!=="POST")return;
+    authAttempt.requests++;
+    if(!observed){observed=req;notify(req);}
+  };
+  page.on("request",watch);
+  try {
+    const button=btn(page,label);
+    await readyAuth(page,kind,true);
+    authAttempt.clicks++; await button.click();
+    await bounded(started,5000,null);
+    if(!observed){
+      // A request with no response must never buy another login/credential
+      // rotation. Re-click only a still-valid, enabled, hydrated form.
+      requireFact(pagePath(page.url())===(kind==="login"?"/login":"/first-login"));
+      await readyAuth(page,kind,true);
+      const enabled=await button.isEnabled();
+      if(!observed && enabled){authAttempt.clicks++;await button.click();}
+    }
+    const req=observed || await bounded(started,20000,null);
+    if(!req){lastUi="auth-request-not-issued";throw Error("missing auth request");}
+    const r=await bounded(req.response(),45000,null);
+    if(!r){lastUi="auth-request-without-response";throw Error("missing auth response");}
+    authAttempt.response=String(r.status());
+    return r;
+  }finally {page.removeListener("request",watch);}
+}
+async function authDiagnostics(page) {
+  if(!page||page.isClosed()||!authAttempt)return;
+  const ui=await page.evaluate(()=>{
+    const form=document.querySelector('form input[autocomplete="username"],form input[autocomplete="new-password"]')?.form;
+    return {ready:["loading","interactive","complete"].includes(document.readyState)?document.readyState:"unknown",
+      online:navigator.onLine, formPresent:!!form, invalid:form?!!form.querySelector(":invalid"):false,
+      fieldsPopulated:form?[...form.querySelectorAll("input")].filter(el=>el.type!=="checkbox").every(el=>el.value.length>0):false,
+      alert:!!document.querySelector('[role="alert"]'), submitDisabled:!!form?.querySelector('button[type="submit"]:disabled')};
+  }).catch(()=>({unavailable:true}));
+  const health=await page.request.get(origin+"/healthz",{timeout:5000,maxRedirects:0}).then(async r=>{
+    const b=await r.json().catch(()=>({}));
+    return {status:r.status(),databaseOK:b.checks?.database==="ok",migrationsOK:b.checks?.migrations==="ok",commitMatch:b.gitCommitSha===expected.slice(0,7)};
+  }).catch(()=>({unavailable:true}));
+  status("AUTH_DIAGNOSTIC "+JSON.stringify({authAttempt,ui,network:pageNetwork.get(page),health}));
+}
 async function login(page,account,password,from){
+  authAttempt={kind:"login",clicks:0,requests:0,response:"none"};
   mark("open-login",page);
   await page.goto(getURL("/login",{from}),{waitUntil:"domcontentloaded"});
+  mark("wait-interactive-login",page);await readyAuth(page,"login");
+  // Use the public control while the fields are still empty. Its round trip is
+  // an observable React state transition, independent of the form-props check.
+  await btn(page,"显示密码").click();
+  await expect(btn(page,"隐藏密码")).toBeVisible();
+  await btn(page,"隐藏密码").click();
+  await expect(btn(page,"显示密码")).toBeVisible();
   mark("fill-login-account",page);
   await page.getByLabel("账号或邮箱",{exact:true}).fill(account);
   mark("fill-login-password",page);
   await page.getByLabel("密码",{exact:true}).fill(password);
   mark("submit-and-inspect-login",page);
-  const [r]=await Promise.all([
-    page.waitForResponse(r=>new URL(r.url()).origin===origin && new URL(r.url()).pathname==="/api/auth/app-session" && r.request().method()==="POST"),
-    btn(page,"立即登录").click()
-  ]);
+  const r=await submitHydratedAuth(page,"login","立即登录");
   lastExchange="login";await noteHttp(r);
   let result;try{result=await r.json();}catch{}
   authExchange=result?.status==="password-setup-required"?"setup-required":result?.status==="ok"?"signed-in":r.ok()?"response-released":"refused";
@@ -303,7 +386,7 @@ async function enterStudent(t,i) {
   requireFact(typeof own.activated==="boolean");
   if(verifiedRestore) requireFact(!own.activated);
   mark("open-student-browser",t);
-  const c=await context(i===1),p=await c.newPage();
+  const c=await context(i===1),p=await c.newPage();pageStudents.set(p,i+1);
   if(!own.activated){
     if(!pending.has(a)){
       mark("locate-owned-unactivated-row",t);
@@ -324,15 +407,14 @@ async function enterStudent(t,i) {
     await p.waitForURL(url=>url.origin===origin&&url.pathname==="/first-login",{timeout:35000});
     mark("wait-first-password-form",p);
     await expect(p.getByRole("heading",{name:"设置你的学习账号密码",exact:true})).toBeVisible();
+    authAttempt={kind:"first-password",clicks:0,requests:0,response:"none"};
+    mark("wait-interactive-first-password",p);await readyAuth(p,"first-password");
     mark("fill-new-password",p);
     await p.getByLabel("新密码",{exact:true}).fill(state.passwords[i]);
     mark("confirm-new-password",p);
     await p.getByLabel("再次输入新密码",{exact:true}).fill(state.passwords[i]);
     mark("submit-first-password",p);
-    const [r]=await Promise.all([
-      p.waitForResponse(r=>new URL(r.url()).origin===origin && new URL(r.url()).pathname==="/api/auth/first-password" && r.request().method()==="POST"),
-      btn(p,"设置密码并进入课程").click()
-    ]);
+    const r=await submitHydratedAuth(p,"first-password","设置密码并进入课程");
     lastExchange="first-password";await noteHttp(r);
     status("AUTH exchange=first-password status="+r.status()+" reason="+(lastReason||"none"));
     requireFact(r.ok());authExchange="first-password-accepted";receipt("in-progress");
@@ -380,7 +462,7 @@ async function approveAndGroup(t,students){
   view=await read(t,"/api/classroom/live",b);
   requireFact(view.groups.length===1 && view.groups[0].members===2 && view.unassigned.length===0);
   requireFact(!state.groupId || state.groupId===view.groups[0].id);state.groupId=view.groups[0].id;save();
-  for(const p of students) await expect(p.locator("[data-uais-plaza-membership]").filter({hasText:className}).getByRole("link",{name:"进入学习",exact:true})).toBeVisible({timeout:30000});
+  for(const p of students) { mark("wait-approved-class-card",p);await expect(p.locator("[data-uais-plaza-membership]").filter({hasText:className}).getByRole("link",{name:"进入学习",exact:true})).toBeVisible({timeout:30000}); }
   passed("two-approved-students-one-group");
 }
 const liveBase = ()=>({courseId:state.courseId,classId:state.classId});
@@ -418,19 +500,20 @@ async function enterLive(t,students){
   requireFact(verified.session.brief===question.prompt&&verified.group.id===state.groupId);
   if(verified.session.status==="active"){
     for(const p of students){
+      mark("enter-current-class",p);
       await p.getByRole("link",{name:"进入当前课堂",exact:true}).first().click({timeout:55000});
-      await expect(p.getByRole("region",{name:"本组讨论",exact:true})).toBeVisible();
+      mark("check-shared-room",p);await expect(p.getByRole("region",{name:"本组讨论",exact:true})).toBeVisible();
       requireFact(new URL(p.url()).searchParams.get("sessionId")===state.sessionId);
     }
   } else {
     requireFact(state.passes.includes("shared-conclusion")&&state.passes.includes("teacher-intervention"));
-    for(const p of students) await p.goto(origin+roomPath());
+    for(const p of students) {mark("open-archived-room",p);await p.goto(origin+roomPath());}
   }
   passed("exact-question-open-on-two-devices");
 }
 const aiRows=p=>p.getByRole("list",{name:"讨论记录",exact:true}).getByRole("listitem").filter({hasText:"数学助教 · AI"});
 async function verifyAI(students,n){
-  step="real-host-stage-"+n;
+  step="real-host-stage-"+n;mark("wait-shared-host-turn",students[0]);
   await until(async()=>{
     const group=(await room(students[0])).group;
     if(group.hostStatus==="failed" && group.messages.filter(m=>m.role==="assistant").length<n) {
@@ -439,14 +522,14 @@ async function verifyAI(students,n){
       // The real host enforces a fifteen-second retry interval. Retry once
       // through its own UI, and keep all synthetic work for a later rerun.
       await new Promise(r=>setTimeout(r,16000));
-      await btn(students[0],"重试 AI 主持").click();
+      mark("retry-host-through-room",students[0]);await btn(students[0],"重试 AI 主持").click();
       await new Promise(r=>setTimeout(r,1500));
       return false;
     }
     return group.messages.filter(m=>m.role==="assistant").length>=n;
   },75000);
-  await expect(aiRows(students[0]).nth(n-1)).toBeVisible({timeout:25000});
-  await expect(aiRows(students[1]).nth(n-1)).toBeVisible({timeout:25000});
+  mark("verify-host-first-screen",students[0]);await expect(aiRows(students[0]).nth(n-1)).toBeVisible({timeout:25000});
+  mark("verify-host-second-screen",students[1]);await expect(aiRows(students[1]).nth(n-1)).toBeVisible({timeout:25000});
   const text=await aiRows(students[0]).nth(n-1).innerText();
   requireFact(text===(await aiRows(students[1]).nth(n-1).innerText()) && text.length>10 && !text.includes("演练主持") && !text.includes("暂时不可用"));
   passed("shared-ai-turn-"+n);
@@ -455,7 +538,8 @@ async function advance(page,stage,label,button){
   const group=(await room(page)).group;
   if(group[stage]){requireFact(group[stage]===synthetic[stage]);return;}
   requireFact(group.stage===stage);
-  await page.getByLabel(label,{exact:true}).fill(synthetic[stage]);
+  mark("fill-group-stage",page);await page.getByLabel(label,{exact:true}).fill(synthetic[stage]);
+  mark("submit-group-stage",page);
   await latched(page,"/api/classroom/live",()=>btn(page,button).click(),b=>b.action==="advance"&&b.stage===stage&&b.groupId===state.groupId);
 }
 async function intervention(t,students){
@@ -463,7 +547,7 @@ async function intervention(t,students){
   step="teacher-intervention";
   let v=await room(students[1]);
   if(!v.group.messages.some(m=>m.role==="teacher"&&m.text===synthetic.guidance)) {
-    if(!v.group.help) await latched(students[1],"/api/classroom/live",()=>btn(students[1],"向教师求助").click(),b=>b.action==="help");
+    mark("request-teacher-help",students[1]);if(!v.group.help) await latched(students[1],"/api/classroom/live",()=>btn(students[1],"向教师求助").click(),b=>b.action==="help");
     const card=t.locator("article").filter({hasText:"正在请求教师帮助"});
     await expect(card).toHaveCount(1,{timeout:30000});
     const page=await t.context().newPage();
@@ -474,7 +558,7 @@ async function intervention(t,students){
     await latched(page,"/api/classroom/live",()=>btn(page,"发送发言").click(),b=>b.action==="message");
     await page.close();
   }
-  for(const p of students)await expect(p.getByRole("list",{name:"讨论记录"}).getByText(synthetic.guidance,{exact:true})).toBeVisible({timeout:22000});
+  for(const p of students){mark("verify-teacher-message",p);await expect(p.getByRole("list",{name:"讨论记录"}).getByText(synthetic.guidance,{exact:true})).toBeVisible({timeout:22000});}
   passed("teacher-intervention");
 }
 async function collaborate(t,students){
@@ -485,7 +569,7 @@ async function collaborate(t,students){
   await verifyAI(students,3);
   step="group-conclusion";await advance(students[0],"conclusion","本组结论","提交小组结论");
   for(const p of students){
-    await expect(p.getByRole("region",{name:"小组成果"}).getByText(synthetic.conclusion,{exact:true})).toBeVisible({timeout:20000});
+    mark("verify-shared-conclusion",p);await expect(p.getByRole("region",{name:"小组成果"}).getByText(synthetic.conclusion,{exact:true})).toBeVisible({timeout:20000});
     const v=await room(p);requireFact(v.group.stage==="done"&&v.group.conclusion===synthetic.conclusion);
   }
   passed("shared-conclusion");
@@ -495,19 +579,21 @@ async function individual(t,students){
     step="individual-submission-"+(i+1);
     const a=actors[i],answer="第 "+(i+1)+" 份合成验收作答。由 P(k) 推出 P(k+1) 才能从起点延伸；我的反例为 n≤1。";
     const feedback="验收反馈 "+(i+1)+"：已识别蕴含方向，请继续核对起点。";
-    await p.getByRole("link",{name:"返回个人任务",exact:true}).click();
+    mark("return-to-individual-task",p);await p.getByRole("link",{name:"返回个人任务",exact:true}).click();
+    mark("verify-personal-lesson",p);
     await expect(p.getByRole("heading",{name:baseLessonTitle,exact:true})).toBeVisible();
     let unit=await read(p,unitPath(),{activityId:state.activityId});
     if(!unit.formative?.attempted){
-      await p.getByRole("radio").first().check();
+      mark("select-formative-answer",p);await p.getByRole("radio").first().check();
+      mark("submit-formative-answer",p);
       await latched(p,"/api/learning/activities/"+state.activityId+"/formative-attempt",()=>btn(p,"提交检查").click());
     }
     if(!unit.submission || unit.submission.state==="draft"){
       const text=p.getByLabel("学习产物正文",{exact:true});
       await expect(text).toBeEnabled();
-      await text.fill(answer);
+      mark("write-personal-answer",p);await text.fill(answer);
       await expect(btn(p,"封存并提交")).toBeEnabled({timeout:35000});
-      await latched(p,"/api/learning/activities/"+state.activityId+"/submission/submit",()=>btn(p,"封存并提交").click());
+      mark("seal-personal-answer",p);await latched(p,"/api/learning/activities/"+state.activityId+"/submission/submit",()=>btn(p,"封存并提交").click());
     }
     unit=await read(p,unitPath(),{activityId:state.activityId});
     requireFact(["submitted","accepted"].includes(unit.submission?.state) && unit.submission.currentVersion.contentText===answer);
@@ -521,9 +607,10 @@ async function individual(t,students){
       await latched(t,"/api/teaching/submissions/"+state.submissions[a]+"/decision",()=>btn(t,"发布反馈并接受").click());
     }
     // New isolated browser without cookies, genuine sign-in, then refresh.
-    const c=await context(i===1),fresh=await c.newPage();
+    const c=await context(i===1),fresh=await c.newPage();pageStudents.set(fresh,i+1);
     requireFact(await login(fresh,a,state.passwords[i],personal()));
-    await expect(fresh.getByText(feedback,{exact:true})).toBeVisible({timeout:35000});await fresh.reload();
+    mark("read-released-feedback-after-login",fresh);await expect(fresh.getByText(feedback,{exact:true})).toBeVisible({timeout:35000});
+    mark("reload-personal-feedback",fresh);await fresh.reload();
     await expect(fresh.getByText("教师已接受",{exact:true}).first()).toBeVisible();
     await expect(fresh.getByText(feedback,{exact:true})).toBeVisible();await c.close();
     passed("personal-submission-feedback-relogin-"+(i+1));
@@ -557,6 +644,7 @@ main().catch(async error=>{
   const page=diagnosticPage;
   const route=page&&!page.isClosed()?pagePath(page.url()):"none";
   const form=await formType(page);
+  await authDiagnostics(page).catch(()=>{});
   const frame=String(error?.stack||"").split("\n").filter(line=>/^\s*at /.test(line)).map(line=>line.match(/production-acceptance\.cjs:(\d+):\d+/)).find(Boolean);
   const line=frame?frame[1]:"unknown";
   if(state && lock && fs.existsSync(lock) && fs.readFileSync(lock,"utf8")===String(process.pid)) receipt("blocked:"+step);
