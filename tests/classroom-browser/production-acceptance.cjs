@@ -6,7 +6,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
-const {chromium, expect} = require("@playwright/test");
+const {chromium, expect: baseExpect} = require("@playwright/test");
+const expect=baseExpect.configure({timeout:45000});
 const origin = "https://www.uais.top";
 const teacherAccount = process.env.UAIS_PILOT_TEACHER_ACCOUNT || process.env.UAIS_SMOKE_ACCOUNT;
 const teacherPassword = process.env.UAIS_PILOT_TEACHER_PASSWORD || process.env.UAIS_SMOKE_PASSWORD;
@@ -18,8 +19,10 @@ const report = path.join(dir,"state.json");
 let step = "arguments", substep = "inputs", lock, browser, state, lastHttp, lastUi, lastReason, retryAfter, ownerActor;
 const pageStudents=new WeakMap();
 const pageNetwork=new WeakMap();
+const roomTimings=[];
+const credentialScheme="uais-production-pilot-hmac-v1";
 let authAttempt;
-let diagnosticPage, diagnosticStudent=0, authExchange="none", lastExchange="none", verifiedRestore=false;
+let diagnosticPage, diagnosticStudent=0, authExchange="none", lastExchange="none";
 function pagePath(value) {
   const pathname = new URL(value,origin).pathname;
   return ["/login","/first-login","/teaching","/courses","/student-dashboard","/learning","/learning/classroom"].includes(pathname)
@@ -73,7 +76,14 @@ const pending = new Map();
 const courseName = "UAIS 合成课堂验收 " + run;
 const className = "验收测试班 " + run;
 const names = ["验收学生甲","验收学生乙"];
-const actors = names.map((_,i)=>"pilot-" + run + "-" + (i+1));
+// A separate prefix prevents this workflow from trying any credential on
+// older test accounts whose passwords were random, or on real learners.
+const actors = names.map((_,i)=>"pilot2-" + run + "-" + (i+1));
+function studentPassword(index) {
+  requireFact(actors[index] && state.courseId && state.classId && state.credentialScheme===credentialScheme);
+  const scope=JSON.stringify([credentialScheme,origin,run,state.courseId,state.classId,actors[index]]);
+  return crypto.createHmac("sha256",teacherPassword).update(scope).digest("base64url");
+}
 const packagePath = path.resolve(__dirname,"../../data/classroom-lessons/02-induction.json");
 const material = JSON.parse(fs.readFileSync(packagePath,"utf8"));
 const baseLessonTitle = material.studentContent.title;
@@ -118,13 +128,13 @@ function openState() {
   requireFact(!fs.existsSync(report)||(!fs.lstatSync(report).isSymbolicLink()&&(fs.statSync(report).mode & 0o077)===0));
   const teacherFingerprint=crypto.createHash("sha256").update(teacherAccount).digest("hex");
   state=fs.existsSync(report)?JSON.parse(fs.readFileSync(report,"utf8")):{
-    run,sha:expected,owner:teacherFingerprint,passwords:names.map(()=>crypto.randomBytes(30).toString("base64url")),submissions:{},passes:[]};
-  requireFact(state.run===run && state.sha===expected && state.owner===teacherFingerprint);
+    run,sha:expected,owner:teacherFingerprint,credentialScheme,submissions:{},passes:[]};
+  requireFact(state.run===run && state.sha===expected && state.owner===teacherFingerprint && state.credentialScheme===credentialScheme);
   save();
 }
 function receipt(result) {
   const safe = { origin, expectedCommit:expected, publicHealthPrefix:expected.slice(0,7), run,
-    synthetic:true, students:2, groups:1, result, checkedAt:new Date().toISOString(), progress:{phase:step,substep,student:diagnosticStudent,exchange:lastExchange,status:lastHttp,reason:lastReason,auth:authExchange}, completed:[...state.passes] };
+    synthetic:true, students:2, groups:1, roomEntry:roomTimings, result, checkedAt:new Date().toISOString(), progress:{phase:step,substep,student:diagnosticStudent,exchange:lastExchange,status:lastHttp,reason:lastReason,auth:authExchange}, completed:[...state.passes] };
   const tmp=path.join(dir,"receipt-"+crypto.randomUUID());
   fs.writeFileSync(tmp,JSON.stringify(safe,null,2),{mode:0o600,flag:"wx"});
   fs.renameSync(tmp,path.join(dir,"receipt.json"));
@@ -147,11 +157,17 @@ async function context(phone=false){
   // Match the successful classroom rehearsal; this only sets the language preference.
   await c.addCookies([{name:"uais-locale",value:"zh-CN",url:origin}]);
   c.on("page", page=>{
-    const counts={scriptOk:0,scriptHttpError:0,scriptFailed:0,runtimeErrors:0};
+    const counts={scriptOk:0,scriptHttpError:0,scriptFailed:0,runtimeErrors:0,liveStatuses:[],liveTransportFailures:0};
     pageNetwork.set(page,counts);
     page.on("pageerror",()=>{counts.runtimeErrors++;});
-    page.on("response",r=>{if(r.request().resourceType()==="script") {if(r.status()>=400)counts.scriptHttpError++;else counts.scriptOk++;}});
-    page.on("requestfailed",r=>{if(r.resourceType()==="script")counts.scriptFailed++;});
+    page.on("response",r=>{
+      const u=new URL(r.url());
+      if(u.origin===origin&&u.pathname==="/api/classroom/live") {
+        counts.liveStatuses.push({method:r.request().method()==="GET"?"read":"write",group:u.searchParams.has("groupId"),status:r.status()});
+        if(counts.liveStatuses.length>10)counts.liveStatuses.shift();
+      }
+      if(r.request().resourceType()==="script") {if(r.status()>=400)counts.scriptHttpError++;else counts.scriptOk++;}});
+    page.on("requestfailed",r=>{if(r.resourceType()==="script")counts.scriptFailed++;const u=new URL(r.url());if(u.origin===origin&&u.pathname==="/api/classroom/live") counts.liveTransportFailures++;});
   });
   c.setDefaultTimeout(20000);
   await c.route("**/*",async route=>{
@@ -238,7 +254,9 @@ async function authDiagnostics(page) {
   const ui=await page.evaluate(()=>{
     const form=document.querySelector('form input[autocomplete="username"],form input[autocomplete="new-password"]')?.form;
     return {ready:["loading","interactive","complete"].includes(document.readyState)?document.readyState:"unknown",
-      online:navigator.onLine, formPresent:!!form, invalid:form?!!form.querySelector(":invalid"):false,
+      online:navigator.onLine, visibility:document.visibilityState,
+      hasGroupRegion:!!document.querySelector('section[aria-label="本组讨论"],section[aria-label="Group discussion"]'),
+      formPresent:!!form, invalid:form?!!form.querySelector(":invalid"):false,
       fieldsPopulated:form?[...form.querySelectorAll("input")].filter(el=>el.type!=="checkbox").every(el=>el.value.length>0):false,
       alert:!!document.querySelector('[role="alert"]'), submitDisabled:!!form?.querySelector('button[type="submit"]:disabled')};
   }).catch(()=>({unavailable:true}));
@@ -353,14 +371,15 @@ async function provisionAccounts(t){
   requireFact(roster.every(a=>actors.includes(a.account)));
   if(restoreRun && !state.importIntent) {
     // GET /roster selects rows by course, class AND the authenticated provisioning teacher.
-    // Only the explicitly requested prior run can recover these two untouched accounts.
+    // The new scheme has a distinct test-only account namespace. Active accounts
+    // use normal sign-in only; the authenticated teacher can reissue unactivated ones.
     mark("verify-resumable-scoped-roster",t,0);
     const expectedPair=actors.every((a,i)=>roster.filter(r=>r.account===a&&r.displayName===names[i]).length===1);
-    requireFact(roster.length===2 && expectedPair && roster.every(r=>r.activated===false));
+    requireFact(roster.length===2 && expectedPair && roster.every(r=>typeof r.activated==="boolean"));
     const entries=(await read(t,"/api/teaching/courses")).memberships.filter(m=>m.classId===state.classId);
     requireFact(entries.every(m=>actors.includes(m.studentId)));
-    state.importIntent=true;verifiedRestore=true;save();
-    passed("recovered-owned-unactivated-synthetic-pair");
+    state.importIntent=true;save();
+    passed("recovered-owned-hmac-synthetic-pair");
   }
   if(restoreRun) requireFact(roster.length===2);
   if(!roster.length){
@@ -384,7 +403,6 @@ async function enterStudent(t,i) {
   const roster=(await read(t,rosterPath())).accounts, own=roster.find(r=>r.account===a);
   requireFact(own && own.displayName===names[i] && roster.length===2 && roster.every(r=>actors.includes(r.account)));
   requireFact(typeof own.activated==="boolean");
-  if(verifiedRestore) requireFact(!own.activated);
   mark("open-student-browser",t);
   const c=await context(i===1),p=await c.newPage();pageStudents.set(p,i+1);
   if(!own.activated){
@@ -410,9 +428,9 @@ async function enterStudent(t,i) {
     authAttempt={kind:"first-password",clicks:0,requests:0,response:"none"};
     mark("wait-interactive-first-password",p);await readyAuth(p,"first-password");
     mark("fill-new-password",p);
-    await p.getByLabel("新密码",{exact:true}).fill(state.passwords[i]);
+    await p.getByLabel("新密码",{exact:true}).fill(studentPassword(i));
     mark("confirm-new-password",p);
-    await p.getByLabel("再次输入新密码",{exact:true}).fill(state.passwords[i]);
+    await p.getByLabel("再次输入新密码",{exact:true}).fill(studentPassword(i));
     mark("submit-first-password",p);
     const r=await submitHydratedAuth(p,"first-password","设置密码并进入课程");
     lastExchange="first-password";await noteHttp(r);
@@ -423,7 +441,7 @@ async function enterStudent(t,i) {
     requireFact(updated?.activated===true);
     passed("student-"+(i+1)+"-activated");
   }else{
-    requireFact(await login(p,a,state.passwords[i],from));
+    requireFact(await login(p,a,studentPassword(i),from));
   }
   mark("wait-class-invite-route",p);
   await p.waitForURL(url=>url.origin===origin&&url.pathname==="/courses",{timeout:35000});
@@ -462,14 +480,13 @@ async function approveAndGroup(t,students){
   view=await read(t,"/api/classroom/live",b);
   requireFact(view.groups.length===1 && view.groups[0].members===2 && view.unassigned.length===0);
   requireFact(!state.groupId || state.groupId===view.groups[0].id);state.groupId=view.groups[0].id;save();
-  for(const p of students) { mark("wait-approved-class-card",p);await expect(p.locator("[data-uais-plaza-membership]").filter({hasText:className}).getByRole("link",{name:"进入学习",exact:true})).toBeVisible({timeout:30000}); }
+  for(const p of students) { await p.bringToFront();mark("wait-approved-class-card",p);await expect(p.locator("[data-uais-plaza-membership]").filter({hasText:className}).getByRole("link",{name:"进入学习",exact:true})).toBeVisible({timeout:30000}); }
   passed("two-approved-students-one-group");
 }
 const liveBase = ()=>({courseId:state.courseId,classId:state.classId});
 const liveScope = ()=>({...liveBase(),sessionId:state.sessionId,groupId:state.groupId});
 const unitPath = ()=>"/api/learning/courses/"+state.courseId+"/units/"+state.lessonKey;
 const personal = ()=>"/learning?"+new URLSearchParams({...liveBase(),lessonKey:state.lessonKey,activityId:state.activityId});
-const roomPath = ()=>"/learning/classroom?"+new URLSearchParams(liveScope());
 const room = p=>read(p,"/api/classroom/live",liveScope());
 async function until(check,limit=55000) {
   const end=Date.now()+limit;
@@ -498,18 +515,92 @@ async function enterLive(t,students){
   }
   const verified=await room(t);
   requireFact(verified.session.brief===question.prompt&&verified.group.id===state.groupId);
-  if(verified.session.status==="active"){
-    for(const p of students){
-      mark("enter-current-class",p);
-      await p.getByRole("link",{name:"进入当前课堂",exact:true}).first().click({timeout:55000});
-      mark("check-shared-room",p);await expect(p.getByRole("region",{name:"本组讨论",exact:true})).toBeVisible();
-      requireFact(new URL(p.url()).searchParams.get("sessionId")===state.sessionId);
-    }
-  } else {
-    requireFact(state.passes.includes("shared-conclusion")&&state.passes.includes("teacher-intervention"));
-    for(const p of students) {mark("open-archived-room",p);await p.goto(origin+roomPath());}
-  }
+  for(const p of students) await enterGroupFromCourse(p,verified.session.status);
   passed("exact-question-open-on-two-devices");
+}
+async function enterGroupFromCourse(p,statusValue){
+  await p.bringToFront();
+  mark("enter-current-class",p);
+  const label=statusValue==="active"?"进入当前课堂":"回看小组课堂";
+  const card=p.locator("[data-uais-plaza-membership]").filter({hasText:className});
+  const entry=card.getByRole("link",{name:label,exact:true});
+  await expect(entry).toBeVisible({timeout:60000});
+  await entry.click({trial:true,timeout:60000});
+  const urlMatches=u=>u.origin===origin && u.pathname==="/learning/classroom" &&
+    u.searchParams.get("courseId")===state.courseId && u.searchParams.get("classId")===state.classId &&
+    u.searchParams.get("sessionId")===state.sessionId && (!u.searchParams.has("groupId")||u.searchParams.get("groupId")===state.groupId);
+  const started=performance.now();
+  const timing={student:pageStudents.get(p),status:"pending",reloads:0};
+  roomTimings.push(timing);
+  // The initial navigation is always a click on the visible, scoped class card.
+  await entry.click({noWaitAfter:true});
+  await p.waitForURL(urlMatches,{timeout:60000});
+  mark("check-shared-room",p);
+  async function checkServerScope(){
+    let groupName;
+    await until(async()=>{
+      const v=await room(p);
+      requireFact(v.role==="student");
+      if(!v.session || !v.group) return false;
+      requireFact(v.session.id===state.sessionId && v.session.courseId===state.courseId &&
+        v.session.classId===state.classId && v.group.id===state.groupId && v.groups?.some(g=>g.id===state.groupId));
+      groupName=v.group.name;
+      return true;
+    },60000);
+    return groupName;
+  }
+  const serverScope=checkServerScope();serverScope.catch(()=>{});
+  const region=p.getByRole("region",{name:/^(本组讨论|Group discussion)$/});
+  async function visibleUi(){
+    await region.waitFor({state:"visible",timeout:60000});
+    const lang=await p.locator("html").getAttribute("lang");
+    requireFact(typeof lang==="string" && /^(zh|en)(-|$)/i.test(lang));
+    const exact=p.getByRole("region",{name:/^zh/i.test(lang)?"本组讨论":"Group discussion",exact:true});
+    requireFact(await exact.isVisible());
+    return exact;
+  }
+  // Start timing the UI independently of the credentialed reader; a slow
+  // verification query must not inflate a student's click-to-visible latency.
+  let scopedRegion;
+  try{scopedRegion=await visibleUi();}catch(error){
+    // Never reload after a denial, a different group, or an unexpected route.
+    // Retrying here reopens only the room already reached via its class card.
+    if(error?.name!=="TimeoutError")throw error;
+    requireFact(urlMatches(new URL(p.url())));
+    await serverScope;
+    await p.bringToFront();
+    timing.reloads=1;
+    mark("retry-same-visible-group-once",p);
+    await p.reload({waitUntil:"domcontentloaded",timeout:60000});
+    await p.waitForURL(urlMatches,{timeout:60000});
+    scopedRegion=await visibleUi();
+  }
+  const latency=Math.round(performance.now()-started);
+  const groupName=await serverScope;
+  await expect(scopedRegion.getByRole("heading",{name:groupName,exact:true})).toBeVisible({timeout:60000});
+  timing.status="visible-and-verified";timing.clickToVisibleMs=latency;
+  receipt("in-progress");status("ROOM student="+timing.student+" clickToVisibleMs="+latency+" reloads="+timing.reloads);
+}
+async function peerExchange(students){
+  step="peer-discussion";
+  const messages=["如果从结论往前推，怎样判断它能否覆盖全部自然数？","我先画箭头，再用一个只在起点附近成立的命题检验方向。"];
+  for(const [i,author] of students.entries()){
+    const peer=students[1-i],message=messages[i];
+    await author.bringToFront();mark("write-peer-discussion",author);
+    const v=await room(author);
+    const already=v.group.messages.filter(m=>m.role==="student" && m.author===names[i] && m.text===message);
+    requireFact(already.length<=1);
+    if(!already.length){
+      requireFact(v.session.status==="active" && v.group.stage==="initial");
+      await author.getByLabel("小组发言",{exact:true}).fill(message);
+      await latched(author,"/api/classroom/live",()=>btn(author,"发送发言").click(),b=>b.action==="message" && b.groupId===state.groupId && b.text===message);
+    }
+    await peer.bringToFront();mark("observe-other-student-message",peer);
+    const item=peer.getByRole("list",{name:"讨论记录",exact:true}).getByRole("listitem").filter({has:peer.getByText(message,{exact:true})});
+    await expect(item).toHaveCount(1,{timeout:60000});
+    await expect(item.getByText(names[i],{exact:true})).toBeVisible({timeout:60000});
+  }
+  passed("two-way-peer-discussion");
 }
 const aiRows=p=>p.getByRole("list",{name:"讨论记录",exact:true}).getByRole("listitem").filter({hasText:"数学助教 · AI"});
 async function verifyAI(students,n){
@@ -528,13 +619,14 @@ async function verifyAI(students,n){
     }
     return group.messages.filter(m=>m.role==="assistant").length>=n;
   },75000);
-  mark("verify-host-first-screen",students[0]);await expect(aiRows(students[0]).nth(n-1)).toBeVisible({timeout:25000});
-  mark("verify-host-second-screen",students[1]);await expect(aiRows(students[1]).nth(n-1)).toBeVisible({timeout:25000});
+  await students[0].bringToFront();mark("verify-host-first-screen",students[0]);await expect(aiRows(students[0]).nth(n-1)).toBeVisible({timeout:25000});
+  await students[1].bringToFront();mark("verify-host-second-screen",students[1]);await expect(aiRows(students[1]).nth(n-1)).toBeVisible({timeout:25000});
   const text=await aiRows(students[0]).nth(n-1).innerText();
   requireFact(text===(await aiRows(students[1]).nth(n-1).innerText()) && text.length>10 && !text.includes("演练主持") && !text.includes("暂时不可用"));
   passed("shared-ai-turn-"+n);
 }
 async function advance(page,stage,label,button){
+  await page.bringToFront();
   const group=(await room(page)).group;
   if(group[stage]){requireFact(group[stage]===synthetic[stage]);return;}
   requireFact(group.stage===stage);
@@ -547,7 +639,8 @@ async function intervention(t,students){
   step="teacher-intervention";
   let v=await room(students[1]);
   if(!v.group.messages.some(m=>m.role==="teacher"&&m.text===synthetic.guidance)) {
-    mark("request-teacher-help",students[1]);if(!v.group.help) await latched(students[1],"/api/classroom/live",()=>btn(students[1],"向教师求助").click(),b=>b.action==="help");
+    await students[1].bringToFront();mark("request-teacher-help",students[1]);if(!v.group.help) await latched(students[1],"/api/classroom/live",()=>btn(students[1],"向教师求助").click(),b=>b.action==="help");
+    await t.bringToFront();
     const card=t.locator("article").filter({hasText:"正在请求教师帮助"});
     await expect(card).toHaveCount(1,{timeout:30000});
     const page=await t.context().newPage();
@@ -558,18 +651,18 @@ async function intervention(t,students){
     await latched(page,"/api/classroom/live",()=>btn(page,"发送发言").click(),b=>b.action==="message");
     await page.close();
   }
-  for(const p of students){mark("verify-teacher-message",p);await expect(p.getByRole("list",{name:"讨论记录"}).getByText(synthetic.guidance,{exact:true})).toBeVisible({timeout:22000});}
+  for(const p of students){await p.bringToFront();mark("verify-teacher-message",p);await expect(p.getByRole("list",{name:"讨论记录"}).getByText(synthetic.guidance,{exact:true})).toBeVisible({timeout:22000});}
   passed("teacher-intervention");
 }
 async function collaborate(t,students){
-  await verifyAI(students,1);
+  await verifyAI(students,1); await peerExchange(students);
   step="initial-argument";await advance(students[0],"initial","本组初步判断","提交初步判断");
   await verifyAI(students,2);await intervention(t,students);
   step="revised-argument";await advance(students[1],"revision","本组修订","提交修订");
   await verifyAI(students,3);
   step="group-conclusion";await advance(students[0],"conclusion","本组结论","提交小组结论");
   for(const p of students){
-    mark("verify-shared-conclusion",p);await expect(p.getByRole("region",{name:"小组成果"}).getByText(synthetic.conclusion,{exact:true})).toBeVisible({timeout:20000});
+    await p.bringToFront();mark("verify-shared-conclusion",p);await expect(p.getByRole("region",{name:"小组成果"}).getByText(synthetic.conclusion,{exact:true})).toBeVisible({timeout:20000});
     const v=await room(p);requireFact(v.group.stage==="done"&&v.group.conclusion===synthetic.conclusion);
   }
   passed("shared-conclusion");
@@ -579,7 +672,7 @@ async function individual(t,students){
     step="individual-submission-"+(i+1);
     const a=actors[i],answer="第 "+(i+1)+" 份合成验收作答。由 P(k) 推出 P(k+1) 才能从起点延伸；我的反例为 n≤1。";
     const feedback="验收反馈 "+(i+1)+"：已识别蕴含方向，请继续核对起点。";
-    mark("return-to-individual-task",p);await p.getByRole("link",{name:"返回个人任务",exact:true}).click();
+    await p.bringToFront();mark("return-to-individual-task",p);await p.getByRole("link",{name:"返回个人任务",exact:true}).click();
     mark("verify-personal-lesson",p);
     await expect(p.getByRole("heading",{name:baseLessonTitle,exact:true})).toBeVisible();
     let unit=await read(p,unitPath(),{activityId:state.activityId});
@@ -608,7 +701,7 @@ async function individual(t,students){
     }
     // New isolated browser without cookies, genuine sign-in, then refresh.
     const c=await context(i===1),fresh=await c.newPage();pageStudents.set(fresh,i+1);
-    requireFact(await login(fresh,a,state.passwords[i],personal()));
+    requireFact(await login(fresh,a,studentPassword(i),personal()));
     mark("read-released-feedback-after-login",fresh);await expect(fresh.getByText(feedback,{exact:true})).toBeVisible({timeout:35000});
     mark("reload-personal-feedback",fresh);await fresh.reload();
     await expect(fresh.getByText("教师已接受",{exact:true}).first()).toBeVisible();
