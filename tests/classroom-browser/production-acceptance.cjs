@@ -11,10 +11,37 @@ const origin = "https://www.uais.top";
 const teacherAccount = process.env.UAIS_PILOT_TEACHER_ACCOUNT || process.env.UAIS_SMOKE_ACCOUNT;
 const teacherPassword = process.env.UAIS_PILOT_TEACHER_PASSWORD || process.env.UAIS_SMOKE_PASSWORD;
 const expected = process.env.UAIS_PILOT_EXPECTED_SHA;
-const run = process.env.UAIS_PILOT_RUN_ID || crypto.randomBytes(6).toString("hex");
+const restoreRun = process.env.UAIS_PILOT_RESUME_RUN_ID || "";
+const run = restoreRun || process.env.UAIS_PILOT_RUN_ID || crypto.randomBytes(6).toString("hex");
 const dir = path.join(os.tmpdir(),"uais-pilot-" + run);
 const report = path.join(dir,"state.json");
 let step = "arguments", substep = "inputs", lock, browser, state, lastHttp, lastUi, lastReason, retryAfter, ownerActor;
+let diagnosticPage, diagnosticStudent=0, authExchange="none", lastExchange="none", verifiedRestore=false;
+function pagePath(value) {
+  const pathname = new URL(value,origin).pathname;
+  return ["/login","/first-login","/teaching","/courses","/student-dashboard","/learning","/learning/classroom"].includes(pathname)
+    ? pathname : pathname.startsWith("/teaching/") ? "/teaching/[resource]" : "other";
+}
+function mark(label,page,student=diagnosticStudent) {
+  substep=label;diagnosticPage=page;diagnosticStudent=student;
+  lastHttp=undefined;lastReason=undefined;lastExchange="none";retryAfter=undefined;
+  const route=page&&!page.isClosed()?pagePath(page.url()):"none";
+  status("STEP phase="+step+" substep="+label+" student="+student+" path="+route);
+  if(state)receipt("in-progress");
+}
+async function formType(page) {
+  if(!page||page.isClosed())return "unavailable";
+  try {
+    return await page.evaluate(()=>{
+      if(document.querySelector('form input[autocomplete="new-password"]'))return "first-password";
+      if(document.querySelector('form input[type="password"]'))return "login";
+      if(document.querySelector('[data-uais-manual-invite-entry]'))return "class-invite";
+      if(document.querySelector('[data-uais-real-learning-dashboard]'))return "student-dashboard";
+      if(document.querySelector('form'))return "other-form";
+      return "no-form";
+    });
+  }catch{return "unavailable";}
+}
 const sameActor=(a,b)=>typeof a==="string" && typeof b==="string" && a.trim().length>0 && a.trim().toLowerCase()===b.trim().toLowerCase();
 const safeReasons = new Set([
   "teacher-role-required","teacher-course-owner-required","teacher-classroom-access-required","classroom-access-denied",
@@ -24,7 +51,11 @@ const safeReasons = new Set([
   "classroom-database-required","password-setup-expired","invite-code-disabled","invite-code-expired","invite-code-at-capacity",
   "student-course-membership-required","classroom-live-unavailable","same-origin-required","live-session-already-active",
   "live-published-activity-required","live-published-question-required","live-stage-changed","course-records-closed",
-  "course-create-failed","teacher-ai-ownership-merge-failed","teacher-course-auth-required","account-or-password-invalid"
+  "course-create-failed","teacher-ai-ownership-merge-failed","teacher-course-auth-required","account-or-password-invalid",
+  "login-credentials-invalid","app-session-signing-secret-missing","app-session-signing-secret-weak",
+  "password-setup-unavailable","password-must-differ-from-initial","password-length-12-128",
+  "password-setup-required","initial-credential-reissue-denied","password-setup-expired","json-required",
+  "password-required","app-auth-provider-unavailable","classroom-account-request-invalid"
 ]);
 async function noteHttp(r) {
   lastHttp=r.status(); lastReason=undefined;retryAfter=undefined;
@@ -90,7 +121,7 @@ function openState() {
 }
 function receipt(result) {
   const safe = { origin, expectedCommit:expected, publicHealthPrefix:expected.slice(0,7), run,
-    synthetic:true, students:2, groups:1, result, checkedAt:new Date().toISOString(), completed:[...state.passes] };
+    synthetic:true, students:2, groups:1, result, checkedAt:new Date().toISOString(), progress:{phase:step,substep,student:diagnosticStudent,exchange:lastExchange,status:lastHttp,reason:lastReason,auth:authExchange}, completed:[...state.passes] };
   const tmp=path.join(dir,"receipt-"+crypto.randomUUID());
   fs.writeFileSync(tmp,JSON.stringify(safe,null,2),{mode:0o600,flag:"wx"});
   fs.renameSync(tmp,path.join(dir,"receipt.json"));
@@ -110,6 +141,8 @@ async function health(page){
 }
 async function context(phone=false){
   const c=await browser.newContext({baseURL:origin,locale:"zh-CN",viewport:phone?{width:390,height:844}:{width:1440,height:1000},serviceWorkers:"block",ignoreHTTPSErrors:false,acceptDownloads:false});
+  // Match the successful classroom rehearsal; this only sets the language preference.
+  await c.addCookies([{name:"uais-locale",value:"zh-CN",url:origin}]);
   c.setDefaultTimeout(20000);
   await c.route("**/*",async route=>{
     const req=route.request(),u=new URL(req.url());
@@ -138,12 +171,22 @@ async function context(phone=false){
   return c;
 }
 async function login(page,account,password,from){
+  mark("open-login",page);
   await page.goto(getURL("/login",{from}),{waitUntil:"domcontentloaded"});
+  mark("fill-login-account",page);
   await page.getByLabel("账号或邮箱",{exact:true}).fill(account);
+  mark("fill-login-password",page);
   await page.getByLabel("密码",{exact:true}).fill(password);
-  const reply=page.waitForResponse(r=>new URL(r.url()).pathname==="/api/auth/app-session" && r.request().method()==="POST");
-  await btn(page,"立即登录").click();
-  const r=await reply;await noteHttp(r);
+  mark("submit-and-inspect-login",page);
+  const [r]=await Promise.all([
+    page.waitForResponse(r=>new URL(r.url()).origin===origin && new URL(r.url()).pathname==="/api/auth/app-session" && r.request().method()==="POST"),
+    btn(page,"立即登录").click()
+  ]);
+  lastExchange="login";await noteHttp(r);
+  let result;try{result=await r.json();}catch{}
+  authExchange=result?.status==="password-setup-required"?"setup-required":result?.status==="ok"?"signed-in":r.ok()?"response-released":"refused";
+  status("AUTH exchange=login status="+r.status()+" result="+authExchange);
+  receipt("in-progress");
   return r.ok();
 }
 async function openTeacher(t){
@@ -167,6 +210,7 @@ async function provision(t) {
   substep="owned-course-readback";
   const owned=courses.courses.filter(c=>c.courseName===courseName && sameActor(c.ownerTeacherId,ownerActor));
   requireFact(owned.length<=1);
+  if(restoreRun) requireFact(owned.length===1);
   if(!state.courseId && !owned.length){
     await btn(t,"创建课堂课程").click();
     const d=t.getByRole("dialog");
@@ -182,6 +226,7 @@ async function provision(t) {
   step="create-class";
   const classes=(await read(t,"/api/teaching/courses")).classes.filter(c=>c.courseId===state.courseId);
   requireFact(classes.length<=1 && classes.every(c=>c.className===className && sameActor(c.ownerTeacherId,ownerActor)));
+  if(restoreRun) requireFact(classes.length===1);
   if(!classes.length){
     requireFact(!state.classId);
     await teaching(t,"学生与班级");await btn(t,"创建班级").click();
@@ -199,6 +244,7 @@ async function provision(t) {
   let lessons=(await read(t,base)).lessons;
   requireFact(lessons.length<=1 && lessons.every(l=>l.title===baseLessonTitle));
   await teaching(t,"课时与任务");
+  if(restoreRun) requireFact(lessons.length===1 && lessons[0].latestVersion===1);
   if(!lessons.length){
     await t.getByLabel("选择课时 JSON 文件",{exact:true}).setInputFiles(packagePath);
     await latched(t,base,()=>btn(t,"确认导入有效课时").click());
@@ -222,6 +268,18 @@ async function provisionAccounts(t){
   await teaching(t,"学生与班级");
   const roster=(await read(t,rosterPath())).accounts;
   requireFact(roster.every(a=>actors.includes(a.account)));
+  if(restoreRun && !state.importIntent) {
+    // GET /roster selects rows by course, class AND the authenticated provisioning teacher.
+    // Only the explicitly requested prior run can recover these two untouched accounts.
+    mark("verify-resumable-scoped-roster",t,0);
+    const expectedPair=actors.every((a,i)=>roster.filter(r=>r.account===a&&r.displayName===names[i]).length===1);
+    requireFact(roster.length===2 && expectedPair && roster.every(r=>r.activated===false));
+    const entries=(await read(t,"/api/teaching/courses")).memberships.filter(m=>m.classId===state.classId);
+    requireFact(entries.every(m=>actors.includes(m.studentId)));
+    state.importIntent=true;verifiedRestore=true;save();
+    passed("recovered-owned-unactivated-synthetic-pair");
+  }
+  if(restoreRun) requireFact(roster.length===2);
   if(!roster.length){
     const csv="account,displayName\n"+actors.map((a,i)=>a+","+names[i]).join("\n");
     await t.getByLabel("选择名单 CSV",{exact:true}).setInputFiles({name:"synthetic.csv",mimeType:"text/csv",buffer:Buffer.from(csv)});
@@ -237,34 +295,68 @@ async function provisionAccounts(t){
   }else requireFact(state.importIntent&&roster.length===2);
 }
 async function enterStudent(t,i) {
-  const c=await context(i===1),p=await c.newPage(),a=actors[i],from="/courses?invite="+encodeURIComponent(state.invite);
+  diagnosticStudent=i+1;authExchange="none";
+  mark("read-scoped-student-status",t);
+  const a=actors[i],from="/courses?invite="+encodeURIComponent(state.invite);
   const roster=(await read(t,rosterPath())).accounts, own=roster.find(r=>r.account===a);
-  requireFact(own && roster.length===2 && roster.every(r=>actors.includes(r.account)));
+  requireFact(own && own.displayName===names[i] && roster.length===2 && roster.every(r=>actors.includes(r.account)));
+  requireFact(typeof own.activated==="boolean");
+  if(verifiedRestore) requireFact(!own.activated);
+  mark("open-student-browser",t);
+  const c=await context(i===1),p=await c.newPage();
   if(!own.activated){
     if(!pending.has(a)){
+      mark("locate-owned-unactivated-row",t);
       requireFact(state.importIntent);
-      const row=t.locator("li").filter({hasText:a});
-      requireFact(await row.count()===1);
-      await row.getByRole("button").first().click();
+      const panel=t.getByRole("region",{name:"学生账号与首次登录",exact:true});
+      const row=panel.locator("li").filter({hasText:a});
+      await expect(row).toHaveCount(1);
+      mark("request-scoped-credential-reissue",t);
+      await row.getByRole("button",{name:"补发初始凭据",exact:true}).click();
+      mark("confirm-scoped-credential-reissue",t);
       const body=await latched(t,rosterPath(),()=>row.getByRole("button",{name:/确认/}).click(),b=>b.action==="reissue"&&b.account===a);
       requireFact(body.credentials?.length===1&&body.credentials[0].account===a);pending.set(a,body.credentials[0].initialPassword);
+      mark("clear-one-time-credential-display",t);
       await btn(t,"清除本次凭据").click();
     }
     requireFact(await login(p,a,pending.get(a),from));pending.delete(a);
+    mark("wait-first-login-route",p);
+    await p.waitForURL(url=>url.origin===origin&&url.pathname==="/first-login",{timeout:35000});
+    mark("wait-first-password-form",p);
+    await expect(p.getByRole("heading",{name:"设置你的学习账号密码",exact:true})).toBeVisible();
+    mark("fill-new-password",p);
     await p.getByLabel("新密码",{exact:true}).fill(state.passwords[i]);
+    mark("confirm-new-password",p);
     await p.getByLabel("再次输入新密码",{exact:true}).fill(state.passwords[i]);
-    await btn(p,"设置密码并进入课程").click();
-  }else requireFact(await login(p,a,state.passwords[i],from));
-  await p.waitForURL(url=>url.pathname==="/courses",{timeout:35000});
+    mark("submit-first-password",p);
+    const [r]=await Promise.all([
+      p.waitForResponse(r=>new URL(r.url()).origin===origin && new URL(r.url()).pathname==="/api/auth/first-password" && r.request().method()==="POST"),
+      btn(p,"设置密码并进入课程").click()
+    ]);
+    lastExchange="first-password";await noteHttp(r);
+    status("AUTH exchange=first-password status="+r.status()+" reason="+(lastReason||"none"));
+    requireFact(r.ok());authExchange="first-password-accepted";receipt("in-progress");
+    mark("confirm-activation-readback",p);
+    const updated=(await read(t,rosterPath())).accounts.find(r=>r.account===a);
+    requireFact(updated?.activated===true);
+    passed("student-"+(i+1)+"-activated");
+  }else{
+    requireFact(await login(p,a,state.passwords[i],from));
+  }
+  mark("wait-class-invite-route",p);
+  await p.waitForURL(url=>url.origin===origin&&url.pathname==="/courses",{timeout:35000});
+  mark("check-student-membership",p);
   const db=await read(p,"/api/teaching/courses");
-  substep="check-student-membership";
   requireFact(db.receipt?.action==="list-student-courses" && sameActor(db.receipt.actorId,a));
-  // This endpoint returns only this student's memberships, with studentId intentionally omitted.
   const membership=db.memberships.find(m=>m.classId===state.classId && m.courseId===state.courseId);
-  if(!membership)await latched(p,"/api/teaching/invite-codes/"+state.invite+"/join",()=>btn(p,"申请加入班级").click());
-  else requireFact(["pending-teacher-review","approved"].includes(membership.membershipStatus));
+  if(!membership){
+    mark("submit-own-invite",p);
+    await latched(p,"/api/teaching/invite-codes/"+state.invite+"/join",()=>btn(p,"申请加入班级").click());
+  }else requireFact(["pending-teacher-review","approved"].includes(membership.membershipStatus));
+  passed("student-"+(i+1)+"-entered-invite-flow");
   return p;
 }
+
 async function approveAndGroup(t,students){
   step="approve-and-group";
   const info=await read(t,"/api/teaching/courses");
@@ -456,11 +548,20 @@ async function main(){
   await provision(t);await provisionAccounts(t);
   step="two-student-first-login";const students=[];
   for(let i=0;i<2;i++) students.push(await enterStudent(t,i));
-  await health(t);await approveAndGroup(t,students);await enterLive(t,students);
+  diagnosticStudent=0;diagnosticPage=t;await health(t);await approveAndGroup(t,students);await enterLive(t,students);
   await collaborate(t,students);await individual(t,students);await finish(t,students[0]);
   receipt("passed");status("ACCEPTED teacher=1 syntheticStudents=2 group=1 sharedAiStages=3 personalFeedbackReadbacks=2");
 }
-main().catch(()=>{process.exitCode=1;if(state && lock && fs.existsSync(lock) && fs.readFileSync(lock,"utf8")===String(process.pid)) receipt("blocked:"+step);status("BLOCKED phase="+step+" lastHttp="+(lastHttp||"none")+" guard="+(lastUi||"none")+" substep="+substep+" reason="+(lastReason||"none")+" retryAfterSeconds="+(retryAfter??"none")+" run="+run);}).finally(async()=>{
+main().catch(async error=>{
+  process.exitCode=1;
+  const page=diagnosticPage;
+  const route=page&&!page.isClosed()?pagePath(page.url()):"none";
+  const form=await formType(page);
+  const frame=String(error?.stack||"").split("\n").filter(line=>/^\s*at /.test(line)).map(line=>line.match(/production-acceptance\.cjs:(\d+):\d+/)).find(Boolean);
+  const line=frame?frame[1]:"unknown";
+  if(state && lock && fs.existsSync(lock) && fs.readFileSync(lock,"utf8")===String(process.pid)) receipt("blocked:"+step);
+  status("BLOCKED phase="+step+" substep="+substep+" student="+diagnosticStudent+" path="+route+" form="+form+" line="+line+" lastHttp="+(lastHttp||"none")+" exchange="+lastExchange+" auth="+authExchange+" guard="+(lastUi||"none")+" reason="+(lastReason||"none")+" retryAfterSeconds="+(retryAfter??"none")+" run="+(/^[a-z0-9]{8,24}$/.test(run)?run:"invalid"));
+}).finally(async()=>{
   pending.clear();if(browser)await browser.close();
   if(lock&&fs.existsSync(lock)&&fs.readFileSync(lock,"utf8")===String(process.pid))fs.unlinkSync(lock);
 });
