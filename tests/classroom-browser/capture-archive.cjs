@@ -48,12 +48,107 @@ async function capture(p, locator, name, purpose, extra={}) {
   await expect(locator).toBeVisible(); await locator.scrollIntoViewIfNeeded();
   await p.evaluate(()=>document.fonts.ready);
   const png=await locator.screenshot({animations:"disabled",caret:"hide",timeout:30000,...extra});
+  await saveShot(p, name, purpose, png);
+}
+async function saveShot(p, name, purpose, png) {
   await fs.writeFile(path.join(out,name),png,{flag:"wx",mode:0o600});
   shots.push({file:name,scope:purpose,route:new URL(p.url()).pathname,date:new Date().toISOString(),
     width:png.readUInt32BE(16),height:png.readUInt32BE(20),sha256:createHash("sha256").update(png).digest("hex")});
   console.log("captured",name);
 }
 async function optional(run) { try { await run(); } catch { console.log("optional-shot-omitted"); } }
+// A crop is a genuine contiguous screen area. Only scrolling is used to bring
+// the previously stored student contribution and the next assistant turn together.
+async function archiveMathTurn(p, list, messages) {
+  const i=messages.findIndex((m,index)=>index>0 && m.role==="assistant" &&
+    messages[index-1].role==="student" && studentAliases.includes(messages[index-1].author));
+  ok(i>0);
+  const rows=list.locator(":scope > li");
+  await expect(rows).toHaveCount(messages.length);
+  const previous=rows.nth(i-1), reply=rows.nth(i);
+  await expect(previous).toContainText(messages[i-1].text);
+  await expect(reply).toContainText(messages[i].text);
+  await expect(reply).toContainText("数学助教 · AI");
+  await list.scrollIntoViewIfNeeded();
+  await previous.evaluate(el=>{
+    const pane=el.parentElement;
+    pane.scrollTop+=el.getBoundingClientRect().top-pane.getBoundingClientRect().top;
+  });
+  const clip=await list.evaluate((pane,index)=>{
+    const a=pane.children[index-1].getBoundingClientRect(), b=pane.children[index].getBoundingClientRect();
+    const bounds=pane.getBoundingClientRect(), y=Math.max(a.top,bounds.top), bottom=Math.min(b.bottom,bounds.bottom);
+    if (y>a.top+2 || bottom<b.bottom-2 || bottom-y<50) return null;
+    return {x:Math.ceil(Math.max(a.left,bounds.left)+window.scrollX),y:Math.ceil(y+window.scrollY),
+      width:Math.floor(Math.min(a.width,b.width,bounds.width)),height:Math.floor(bottom-y)};
+  },i);
+  if(!clip) return capture(p,reply,"ai-math-reply.png","已结课现场课堂中实际保存的数学助教阶段追问");
+  const png=await p.screenshot({clip,animations:"disabled",caret:"hide",timeout:30000});
+  await saveShot(p,"ai-math-reply.png","现场课堂已保存的学生原话与随后一条数学助教阶段追问；非一般聊天室提问的答复",png);
+}
+
+async function composeAiQuestion(p, base, group, personal) {
+  phase="student group AI composer";
+  const ids={...base,groupId:group.id};
+  const history=await read(p,"/api/learning/chatroom/history",ids);
+  ok(history.courseId===base.courseId && history.classId===base.classId && history.groupId===group.id && history.groupName===group.name);
+  ok(Array.isArray(history.members) && history.members.length===2 &&
+    studentAliases.every(alias=>history.members.some(m=>m.displayName===alias)) &&
+    history.members.some(m=>m.isSelf && m.displayName===studentAliases[0]));
+  // Screenshots are limited to the synthetic roster. Refuse to display
+  // unscreened third-party or instructor content in this otherwise unused room.
+  ok(Array.isArray(history.messages) && history.messages.length===0);
+  await p.setViewportSize({width:1480,height:950});
+  await p.goto(url("/learning/chatroom",{...personal,groupId:group.id}),{waitUntil:"domcontentloaded"});
+  const header=p.locator('[data-uais-chatroom-zone="room-header"]'), dock=p.locator('[data-uais-chatroom-zone="agent-dock"]');
+  const roster=p.locator('[data-uais-chatroom-zone="roster"]'), thread=p.locator('[data-uais-chatroom-zone="thread"]');
+  await expect(header.getByRole("heading",{name:group.name,exact:true})).toBeVisible();
+  for (const alias of studentAliases) await expect(roster.getByText(alias,{exact:true})).toBeVisible();
+  const agent=dock.getByRole("button",{name:/@数学助教/}), draft=thread.locator("textarea#group-message");
+  const form=draft.locator("xpath=ancestor::form[1]");
+  await expect(draft).toBeEnabled();await expect(agent).toBeEnabled();await expect(draft).toHaveValue("");
+  await agent.click();
+  const mention="@数学助教";await expect(draft).toHaveValue(/^@数学助教\s*$/);
+  const text=mention+" 我们从 P(k+1) 推出了 P(k)。怎样检验这个方向能否从 P(0) 推到 P(1)？";
+  await draft.fill(text);
+  await expect(draft).toHaveValue(text);await expect(form.getByRole("button",{name:"发送",exact:true})).toBeEnabled();
+  await expect(form.getByText(mention,{exact:true})).toBeVisible();
+  // Capturing only these application-owned zones omits the site header and
+  // account menus. The UI stays a draft: no Enter, Send, or API write.
+  const zones=thread.locator("xpath=..");
+  await capture(p,zones,"ai-chat-workspace.png","普通组内聊天室的成员、中央输入区及四个可点名助教；数学助教提问为未发送草稿");
+  await capture(p,form,"ai-question-compose.png","点选数学助教后，输入区显示提及标记、未发送的问题和发送按钮");
+  await capture(p,dock,"ai-agent-choices.png","组内聊天室里的四个可点选智能体及其分工");
+}
+
+async function learningGuide(p) {
+  phase="optional learning guide";
+  await p.goto(url("/learning"),{waitUntil:"domcontentloaded"});
+  const field=p.getByRole("textbox",{name:"向智能助教提问",exact:true});
+  if (!await field.isVisible()) {
+    const tab = p.getByRole("group",{name:"我的学习右侧栏目切换",exact:true}).getByRole("button",{name:"智能导学",exact:true});
+    try {
+      await tab.waitFor({state:"visible",timeout:9000});
+      if (!await field.isVisible()) await tab.click();
+      await field.waitFor({state:"visible",timeout:9000});
+    } catch { return; }
+  }
+  const form=field.locator("xpath=ancestor::form[1]");
+  await expect(field).toBeEnabled();
+  await field.fill("我该如何区分归纳假设与要证明的结论？");
+  // Capture the three original guide buttons together with the immediately
+  // following form. Leave unrelated course material and the top menus outside.
+  const buttons=form.locator("xpath=preceding-sibling::div[1]");
+  await expect(buttons.getByRole("button")).toHaveCount(3);
+  await form.scrollIntoViewIfNeeded();await p.evaluate(()=>document.fonts.ready);
+  const clip=await form.evaluate(f=>{
+    const a=f.previousElementSibling.getBoundingClientRect(),b=f.getBoundingClientRect();
+    return {x:Math.ceil(Math.min(a.left,b.left)+scrollX),y:Math.ceil(a.top+scrollY),
+      width:Math.floor(Math.max(a.right,b.right)-Math.min(a.left,b.left)),height:Math.floor(b.bottom-a.top)};
+  });
+  const png=await p.screenshot({clip,animations:"disabled",caret:"hide",timeout:30000});
+  await saveShot(p,"ai-learning-guide.png","登录学生在通用学习页看到的三类助教和提问框，示例草稿未发送",png);
+}
+
 async function main() {
   process.umask(0o077);
   ok(teacher && key); await fs.mkdir(out,{mode:0o700,recursive:true});
@@ -110,6 +205,7 @@ async function main() {
   await optional(async()=>{await teacherMessage.scrollIntoViewIfNeeded();
     await capture(p,room,"student-discussion-teacher.png","组内教师介入及相邻消息，教师账号显示处遮盖",{mask:[teacherLabels],maskColor:"#d0d5db"});});
   await optional(()=>capture(p,p.getByRole("region",{name:"小组成果",exact:true}),"student-conclusion.png","组内初始判断、修订与结论"));
+  await optional(()=>archiveMathTurn(p,list,m));
   phase="personal feedback";const personal={...base,activityId:session.activityId,lessonKey:session.lessonKey};
   await p.goto(url("/learning",personal),{waitUntil:"domcontentloaded"});
   const unit=await read(p,"/api/learning/courses/"+encodeURIComponent(courseId)+"/units/"+encodeURIComponent(session.lessonKey),{activityId:session.activityId});
@@ -123,7 +219,9 @@ async function main() {
   const feedback=p.getByRole("heading",{name:"教师已发布反馈",exact:true}).locator("xpath=ancestor::section[1]");
   await expect(feedback).toContainText(unit.feedback.find(f=>f.status==="released").feedbackText);
   await capture(p,feedback,"student-feedback.png","学生端教师已发布的个人反馈");
+  await composeAiQuestion(p,base,g,personal);
+  await optional(()=>learningGuide(p));
   await fs.writeFile(path.join(out,"source.json"),JSON.stringify({origin,release,run,createdAt:new Date().toISOString(),
-    type:"read-only-production-archive",scopes:["approved synthetic class"],shots},null,2),{mode:0o600,flag:"wx"});
+    type:"read-only-production-archive-and-local-ui-draft",scopes:["approved synthetic class","general group composer draft not sent","archived staged facilitator"],shots},null,2),{mode:0o600,flag:"wx"});
 }
 main().then(()=>console.log("completed",shots.length)).catch(()=>{console.error("capture-failed",phase);process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();});
