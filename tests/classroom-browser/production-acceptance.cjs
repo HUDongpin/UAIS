@@ -25,6 +25,25 @@ const roomTimings=[];
 const credentialScheme="uais-production-pilot-hmac-v1";
 let authAttempt;
 let confirmedCloseSession;
+const idleLimitMs=100_000;
+let watchdog, progressAt=0, lastReceiptResult;
+function unlockOwnedRun(){
+  if(lock&&fs.existsSync(lock)&&fs.readFileSync(lock,"utf8")===String(process.pid))fs.unlinkSync(lock);
+}
+function stopHungRun(label){
+  try {
+    if(state&&lock&&fs.existsSync(lock)&&fs.readFileSync(lock,"utf8")===String(process.pid))receipt("stalled:"+label);
+    status("STALLED phase="+step+" substep="+substep+" student="+diagnosticStudent+" idleMs="+Math.round(performance.now()-progressAt)+" cause="+label);
+  } finally {
+    try{unlockOwnedRun();}finally{process.exit(75);}
+  }
+}
+// Run this timer independently of the browser transport. Only genuine stage
+// transitions reset it; background network events and polling do not.
+function progress(){
+  clearTimeout(watchdog);progressAt=performance.now();
+  watchdog=setTimeout(()=>stopHungRun("no-progress"),idleLimitMs);
+}
 let diagnosticPage, diagnosticStudent=0, authExchange="none", lastExchange="none";
 function pagePath(value) {
   const pathname = new URL(value,origin).pathname;
@@ -32,7 +51,7 @@ function pagePath(value) {
     ? pathname : pathname.startsWith("/teaching/") ? "/teaching/[resource]" : "other";
 }
 function mark(label,page,student=pageStudents.get(page)??diagnosticStudent) {
-  substep=label;diagnosticPage=page;diagnosticStudent=student;
+  progress();substep=label;diagnosticPage=page;diagnosticStudent=student;
   lastHttp=undefined;lastReason=undefined;lastExchange="none";retryAfter=undefined;
   const route=page&&!page.isClosed()?pagePath(page.url()):"none";
   status("STEP phase="+step+" substep="+label+" student="+student+" path="+route);
@@ -41,14 +60,14 @@ function mark(label,page,student=pageStudents.get(page)??diagnosticStudent) {
 async function formType(page) {
   if(!page||page.isClosed())return "unavailable";
   try {
-    return await page.evaluate(()=>{
+    return await timed(page.evaluate(()=>{
       if(document.querySelector('form input[autocomplete="new-password"]'))return "first-password";
       if(document.querySelector('form input[type="password"]'))return "login";
       if(document.querySelector('[data-uais-manual-invite-entry]'))return "class-invite";
       if(document.querySelector('[data-uais-real-learning-dashboard]'))return "student-dashboard";
       if(document.querySelector('form'))return "other-form";
       return "no-form";
-    });
+    }),2500);
   }catch{return "unavailable";}
 }
 const sameActor=(a,b)=>typeof a==="string" && typeof b==="string" && a.trim().length>0 && a.trim().toLowerCase()===b.trim().toLowerCase();
@@ -71,7 +90,7 @@ async function noteHttp(r) {
   if(r.ok())return;
   const raw=r.headers()["retry-after"];
   if(typeof raw==="string"&&/^\d{1,6}$/.test(raw)) retryAfter=Number(raw);
-  let body;try{body=await r.json();}catch{}
+  let body;try{body=await jsonBody(r);}catch{}
   const code=body?.reasonCode||body?.access?.reasonCode;
   lastReason=typeof code==="string"&&/^[a-z][a-z0-9-]{2,72}$/.test(code)&&safeReasons.has(code)?code:"unmapped-refusal";
 }
@@ -98,17 +117,39 @@ const synthetic = {
   guidance:"请画出推理的箭头，再说明修订理由。",
 };
 const hostRetries = new Set();
-const status = (message) => process.stdout.write(message+"\n");
+const status = message => fs.writeSync(1,message+"\n");
 const requireFact = (ok) => { if(!ok) throw Error("acceptance assertion"); };
 const btn = (p,name) => p.getByRole("button",{name,exact:true});
 const getURL = (p,q) => origin+p+(q?"?"+new URLSearchParams(q):"");
-const checked = async r => {await noteHttp(r);requireFact(r.ok());return r.json();};
-const latched = async (page,pathname,click,predicate) => {
+const noResult=Symbol("timeout");
+async function timed(promise,ms){
+  const result=await bounded(promise,ms,noResult);
+  if(result===noResult)throw Error("bounded operation timeout");
+  return result;
+}
+const jsonBody=r=>timed(r.json(),10000);
+const checked = async r => {await noteHttp(r);requireFact(r.ok());return jsonBody(r);};
+const latched = async (page,pathname,click,predicate,readback) => {
   const result=page.waitForResponse(r=>new URL(r.url()).origin===origin && new URL(r.url()).pathname===pathname &&
     r.request().method()!=="GET" && (!predicate || predicate(r.request().postDataJSON())),{timeout:45000});
   result.catch(()=>{});
-  await click();
-  return checked(await result);
+  let response;
+  try{
+    await timed(click(),25000);
+    response=await timed(result,45000);
+  }catch(error){
+    if(!readback)throw error;
+    // A lost UI acknowledgement may still have persisted this exact synthetic
+    // action. Verify it in the authenticated room; never send a duplicate.
+    mark("reconcile-unconfirmed-group-write",page);
+    await until(readback,15000);
+    return;
+  }
+  if(!readback)return checked(response);
+  await noteHttp(response);
+  requireFact(response.ok());
+  mark("reconcile-group-write",page);
+  await until(readback,15000);
 };
 function save(){
   const scratch=path.join(dir,"state-"+crypto.randomUUID());
@@ -137,19 +178,25 @@ function openState() {
   save();
 }
 function receipt(result) {
+  const previous=lastReceiptResult;lastReceiptResult=result;
   const safe = { origin, expectedCommit:expected, publicHealthPrefix:expected.slice(0,7), run,
     synthetic:true, students:2, groups:1, roomEntry:roomTimings, result, checkedAt:new Date().toISOString(), progress:{phase:step,substep,student:diagnosticStudent,exchange:lastExchange,status:lastHttp,reason:lastReason,auth:authExchange}, completed:[...state.passes] };
+  if(result.startsWith("stalled:")||result.startsWith("blocked:")){
+    safe.diagnostic={previousResult:previous, idleMs:Math.round(performance.now()-progressAt),
+      network:diagnosticPage?pageNetwork.get(diagnosticPage):undefined,authAttempt,
+      path:diagnosticPage&&!diagnosticPage.isClosed()?pagePath(diagnosticPage.url()):"none"};
+  }
   if(finishInterrupted) safe.mode="finish-interrupted";
   const tmp=path.join(dir,"receipt-"+crypto.randomUUID());
   fs.writeFileSync(tmp,JSON.stringify(safe,null,2),{mode:0o600,flag:"wx"});
   fs.renameSync(tmp,path.join(dir,"receipt.json"));
 }
 function passed(phase) {
-  if(!state.passes.includes(phase)){state.passes.push(phase);save();}
+  progress();if(!state.passes.includes(phase)){state.passes.push(phase);save();}
   receipt("in-progress");status("PASS "+phase);
 }
 async function read(page, pathname, params) {
-  const r=await page.request.get(getURL(pathname,params),{maxRedirects:0,timeout:25000});
+  const r=await timed(page.request.get(getURL(pathname,params),{maxRedirects:0,timeout:20000}),25000);
   return checked(r);
 }
 async function health(page){
@@ -267,7 +314,7 @@ async function submitHydratedAuth(page,kind,label) {
 }
 async function authDiagnostics(page) {
   if(!page||page.isClosed()||!authAttempt)return;
-  const ui=await page.evaluate(()=>{
+  const ui=await timed(page.evaluate(()=>{
     const form=document.querySelector('form input[autocomplete="username"],form input[autocomplete="new-password"]')?.form;
     return {ready:["loading","interactive","complete"].includes(document.readyState)?document.readyState:"unknown",
       online:navigator.onLine, visibility:document.visibilityState,
@@ -275,11 +322,11 @@ async function authDiagnostics(page) {
       formPresent:!!form, invalid:form?!!form.querySelector(":invalid"):false,
       fieldsPopulated:form?[...form.querySelectorAll("input")].filter(el=>el.type!=="checkbox").every(el=>el.value.length>0):false,
       alert:!!document.querySelector('[role="alert"]'), submitDisabled:!!form?.querySelector('button[type="submit"]:disabled')};
-  }).catch(()=>({unavailable:true}));
-  const health=await page.request.get(origin+"/healthz",{timeout:5000,maxRedirects:0}).then(async r=>{
-    const b=await r.json().catch(()=>({}));
+  }),2500).catch(()=>({unavailable:true}));
+  const health=await timed(page.request.get(origin+"/healthz",{timeout:4000,maxRedirects:0}).then(async r=>{
+    const b=await jsonBody(r).catch(()=>({}));
     return {status:r.status(),databaseOK:b.checks?.database==="ok",migrationsOK:b.checks?.migrations==="ok",commitMatch:b.gitCommitSha===expected.slice(0,7)};
-  }).catch(()=>({unavailable:true}));
+  }),5500).catch(()=>({unavailable:true}));
   status("AUTH_DIAGNOSTIC "+JSON.stringify({authAttempt,ui,network:pageNetwork.get(page),health}));
 }
 async function login(page,account,password,from){
@@ -300,7 +347,7 @@ async function login(page,account,password,from){
   mark("submit-and-inspect-login",page);
   const r=await submitHydratedAuth(page,"login","立即登录");
   lastExchange="login";await noteHttp(r);
-  let result;try{result=await r.json();}catch{}
+  let result;try{result=await jsonBody(r);}catch{}
   authExchange=result?.status==="password-setup-required"?"setup-required":result?.status==="ok"?"signed-in":r.ok()?"response-released":"refused";
   status("AUTH exchange=login status="+r.status()+" result="+authExchange);
   receipt("in-progress");
@@ -514,7 +561,7 @@ const personal = ()=>"/learning?"+new URLSearchParams({...liveBase(),lessonKey:s
 const room = p=>read(p,"/api/classroom/live",liveScope());
 async function until(check,limit=55000) {
   const end=Date.now()+limit;
-  while(Date.now()<end){if(await check())return;await new Promise(r=>setTimeout(r,1200));}
+  while(Date.now()<end){if(await timed(check(),Math.max(1,end-Date.now())))return;await new Promise(r=>setTimeout(r,Math.min(1200,Math.max(0,end-Date.now()))));}
   throw Error("timeout");
 }
 async function enterLive(t,students){
@@ -549,7 +596,7 @@ async function enterGroupFromCourse(p,statusValue){
   const card=p.locator("[data-uais-plaza-membership]").filter({hasText:className});
   const entry=card.getByRole("link",{name:label,exact:true});
   await expect(entry).toBeVisible({timeout:60000});
-  await entry.click({trial:true,timeout:60000});
+  mark("confirm-clickable-class-card",p);await entry.click({trial:true,timeout:60000});
   const urlMatches=u=>u.origin===origin && u.pathname==="/learning/classroom" &&
     u.searchParams.get("courseId")===state.courseId && u.searchParams.get("classId")===state.classId &&
     u.searchParams.get("sessionId")===state.sessionId && (!u.searchParams.has("groupId")||u.searchParams.get("groupId")===state.groupId);
@@ -557,8 +604,8 @@ async function enterGroupFromCourse(p,statusValue){
   const timing={student:pageStudents.get(p),status:"pending",reloads:0};
   roomTimings.push(timing);
   // The initial navigation is always a click on the visible, scoped class card.
-  await entry.click({noWaitAfter:true});
-  await p.waitForURL(urlMatches,{timeout:60000});
+  mark("click-class-card",p);await entry.click({noWaitAfter:true});
+  mark("wait-clicked-classroom-route",p);await p.waitForURL(urlMatches,{timeout:60000});
   mark("check-shared-room",p);
   async function checkServerScope(){
     let groupName;
@@ -596,11 +643,11 @@ async function enterGroupFromCourse(p,statusValue){
     timing.reloads=1;
     mark("retry-same-visible-group-once",p);
     await p.reload({waitUntil:"domcontentloaded",timeout:60000});
-    await p.waitForURL(urlMatches,{timeout:60000});
-    scopedRegion=await visibleUi();
+    mark("confirm-reopened-classroom-route",p);await p.waitForURL(urlMatches,{timeout:60000});
+    mark("wait-reopened-group-region",p);scopedRegion=await visibleUi();
   }
   const latency=Math.round(performance.now()-started);
-  const groupName=await serverScope;
+  mark("verify-visible-group-identity",p);const groupName=await serverScope;
   await expect(scopedRegion.getByRole("heading",{name:groupName,exact:true})).toBeVisible({timeout:60000});
   timing.status="visible-and-verified";timing.clickToVisibleMs=latency;
   receipt("in-progress");status("ROOM student="+timing.student+" clickToVisibleMs="+latency+" reloads="+timing.reloads);
@@ -610,18 +657,25 @@ async function peerExchange(students){
   const messages=["如果从结论往前推，怎样判断它能否覆盖全部自然数？","我先画箭头，再用一个只在起点附近成立的命题检验方向。"];
   for(const [i,author] of students.entries()){
     const peer=students[1-i],message=messages[i];
-    await author.bringToFront();mark("write-peer-discussion",author);
+    mark("focus-peer-author",author);await timed(author.bringToFront(),10000);mark("write-peer-discussion",author);
     const v=await room(author);
     const already=v.group.messages.filter(m=>m.role==="student" && m.author===names[i] && m.text===message);
     requireFact(already.length<=1);
     if(!already.length){
       requireFact(v.session.status==="active" && v.group.stage==="initial");
       await author.getByLabel("小组发言",{exact:true}).fill(message);
-      await latched(author,"/api/classroom/live",()=>btn(author,"发送发言").click(),b=>b.action==="message" && b.groupId===state.groupId && b.text===message);
+      mark("send-peer-message",author);
+      await latched(author,"/api/classroom/live",()=>btn(author,"发送发言").click(),
+        b=>b.action==="message" && b.groupId===state.groupId && b.text===message,async()=>{
+          const saved=await room(author);
+          return saved.session?.id===state.sessionId && saved.group?.id===state.groupId &&
+            saved.group.messages.filter(m=>m.role==="student" && m.author===names[i] && m.text===message).length===1;
+        });
     }
-    await peer.bringToFront();mark("observe-other-student-message",peer);
+    mark("focus-other-student",peer);await timed(peer.bringToFront(),10000);mark("observe-other-student-message",peer);
     const item=peer.getByRole("list",{name:"讨论记录",exact:true}).getByRole("listitem").filter({has:peer.getByText(message,{exact:true})});
     await expect(item).toHaveCount(1,{timeout:60000});
+    mark("verify-peer-message-author",peer);
     await expect(item.getByText(names[i],{exact:true})).toBeVisible({timeout:60000});
   }
   passed("two-way-peer-discussion");
@@ -656,7 +710,11 @@ async function advance(page,stage,label,button){
   requireFact(group.stage===stage);
   mark("fill-group-stage",page);await page.getByLabel(label,{exact:true}).fill(synthetic[stage]);
   mark("submit-group-stage",page);
-  await latched(page,"/api/classroom/live",()=>btn(page,button).click(),b=>b.action==="advance"&&b.stage===stage&&b.groupId===state.groupId);
+  await latched(page,"/api/classroom/live",()=>btn(page,button).click(),
+    b=>b.action==="advance"&&b.stage===stage&&b.groupId===state.groupId,async()=>{
+      const saved=await room(page);
+      return saved.session?.id===state.sessionId && saved.group?.id===state.groupId && saved.group[stage]===synthetic[stage];
+    });
 }
 async function intervention(t,students){
   if(state.passes.includes("teacher-intervention"))return;
@@ -672,8 +730,12 @@ async function intervention(t,students){
     const link=new URL(learn,origin);
     requireFact(link.origin===origin&&link.pathname==="/learning/classroom"&&link.searchParams.get("groupId")===state.groupId&&link.searchParams.get("sessionId")===state.sessionId);
     await page.goto(link.href);await page.getByLabel("小组发言",{exact:true}).fill(synthetic.guidance);
-    await latched(page,"/api/classroom/live",()=>btn(page,"发送发言").click(),b=>b.action==="message");
-    await page.close();
+    await latched(page,"/api/classroom/live",()=>btn(page,"发送发言").click(),b=>b.action==="message",async()=>{
+      const saved=await room(page);
+      return saved.session?.id===state.sessionId && saved.group?.id===state.groupId &&
+        saved.group.messages.filter(m=>m.role==="teacher" && m.text===synthetic.guidance).length===1;
+    });
+    await timed(page.close(),8000);
   }
   for(const p of students){await p.bringToFront();mark("verify-teacher-message",p);await expect(p.getByRole("list",{name:"讨论记录"}).getByText(synthetic.guidance,{exact:true})).toBeVisible({timeout:22000});}
   passed("teacher-intervention");
@@ -729,7 +791,7 @@ async function individual(t,students){
     mark("read-released-feedback-after-login",fresh);await expect(fresh.getByText(feedback,{exact:true})).toBeVisible({timeout:35000});
     mark("reload-personal-feedback",fresh);await fresh.reload();
     await expect(fresh.getByText("教师已接受",{exact:true}).first()).toBeVisible();
-    await expect(fresh.getByText(feedback,{exact:true})).toBeVisible();await c.close();
+    await expect(fresh.getByText(feedback,{exact:true})).toBeVisible();await timed(c.close(),8000);
     passed("personal-submission-feedback-relogin-"+(i+1));
   }
 }
@@ -811,17 +873,22 @@ async function main(){
   await collaborate(t,students);await individual(t,students);await finish(t,students[0]);
   receipt("passed");status("ACCEPTED teacher=1 syntheticStudents=2 group=1 sharedAiStages=3 personalFeedbackReadbacks=2");
 }
+progress();
 main().catch(async error=>{
   process.exitCode=1;
   const page=diagnosticPage;
   const route=page&&!page.isClosed()?pagePath(page.url()):"none";
-  const form=await formType(page);
-  await authDiagnostics(page).catch(()=>{});
+  if(state&&lock&&fs.existsSync(lock)&&fs.readFileSync(lock,"utf8")===String(process.pid))receipt("blocked:"+step);
+  const form=await bounded(formType(page),3000,"unavailable");
+  await bounded(authDiagnostics(page).catch(()=>{}),9000,undefined);
   const frame=String(error?.stack||"").split("\n").filter(line=>/^\s*at /.test(line)&&!line.includes("at requireFact ")).map(line=>line.match(/production-acceptance\.cjs:(\d+):\d+/)).find(Boolean);
   const line=frame?frame[1]:"unknown";
-  if(state && lock && fs.existsSync(lock) && fs.readFileSync(lock,"utf8")===String(process.pid)) receipt("blocked:"+step);
   status("BLOCKED phase="+step+" substep="+substep+" student="+diagnosticStudent+" path="+route+" form="+form+" line="+line+" lastHttp="+(lastHttp||"none")+" exchange="+lastExchange+" auth="+authExchange+" guard="+(lastUi||"none")+" reason="+(lastReason||"none")+" retryAfterSeconds="+(retryAfter??"none")+" run="+(/^[a-z0-9]{8,24}$/.test(run)?run:"invalid"));
 }).finally(async()=>{
-  pending.clear();if(browser)await browser.close();
-  if(lock&&fs.existsSync(lock)&&fs.readFileSync(lock,"utf8")===String(process.pid))fs.unlinkSync(lock);
+  pending.clear();
+  if(browser && await bounded(browser.close().then(()=>true,()=>false),8000,false)!==true)stopHungRun("browser-cleanup");
+  unlockOwnedRun();clearTimeout(watchdog);
+  // A remote transport socket may remain live even after disposal returns.
+  // The process has already synchronously written every receipt and status.
+  process.exit(process.exitCode||0);
 });
