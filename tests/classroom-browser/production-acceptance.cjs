@@ -141,14 +141,19 @@ const latched = async (page,pathname,click,predicate,readback) => {
     if(!readback)throw error;
     // A lost UI acknowledgement may still have persisted this exact synthetic
     // action. Verify it in the authenticated room; never send a duplicate.
-    mark("reconcile-unconfirmed-group-write",page);
+    mark("reconcile-unconfirmed-ui-action",page);
     await until(readback,15000);
     return;
   }
-  if(!readback)return checked(response);
+  if(!readback){
+    // Only one-time initial credentials require the actual mutation response.
+    const action=response.request().postDataJSON()?.action;
+    requireFact(pathname===rosterPath() && ["import","reissue"].includes(action));
+    return checked(response);
+  }
   await noteHttp(response);
   requireFact(response.ok());
-  mark("reconcile-group-write",page);
+  mark("verify-ui-action-readback",page);
   await until(readback,15000);
 };
 function save(){
@@ -390,9 +395,14 @@ async function provision(t) {
     for(const [id,value] of Object.entries({"new-course-name":courseName,"new-course-instructor":"课堂验收教师","new-course-unit":"UAIS 合成课堂验收","new-course-department":"数学教育"}))
       await d.locator("#"+id).fill(value);
     substep="submit-new-course";
-    const b=await latched(t,"/api/teaching/courses",()=>btn(d,"完成").click(),payload=>payload.name===courseName);
-    requireFact(b.course?.courseName===courseName && sameActor(b.course.ownerTeacherId,ownerActor) && b.receipt?.action==="create-course");
-    state.courseId=b.course.courseId;save();
+    await latched(t,"/api/teaching/courses",()=>btn(d,"完成").click(),payload=>payload.name===courseName,async()=>{
+      const view=await read(t,"/api/teaching/courses");
+      requireFact(view.receipt?.action==="list-courses" && sameActor(view.receipt.actorId,ownerActor));
+      const matches=view.courses.filter(c=>c.courseName===courseName && sameActor(c.ownerTeacherId,ownerActor));
+      requireFact(matches.length<=1);
+      if(!matches[0]?.courseId)return false;
+      state.courseId=matches[0].courseId;return true;
+    });save();
   }else {
     requireFact(owned.length===1 && (!state.courseId||state.courseId===owned[0].courseId));state.courseId=owned[0].courseId;save();
   }
@@ -404,8 +414,14 @@ async function provision(t) {
     await teaching(t,"学生与班级");await btn(t,"创建班级").click();
     await t.getByLabel("班级名称",{exact:true}).fill(className);
     substep="submit-new-class";
-    const b=await latched(t,"/api/teaching/courses/"+state.courseId+"/classes",()=>btn(t.getByRole("dialog"),"完成").click(),p=>p.className===className);
-    requireFact(b.classItem.className===className && b.classItem.courseId===state.courseId && sameActor(b.classItem.ownerTeacherId,ownerActor));state.classId=b.classItem.classId;state.invite=b.classItem.invitationCode;
+    await latched(t,"/api/teaching/courses/"+state.courseId+"/classes",()=>btn(t.getByRole("dialog"),"完成").click(),p=>p.className===className,async()=>{
+      const view=await read(t,"/api/teaching/courses");
+      const classes=view.classes.filter(c=>c.courseId===state.courseId);
+      requireFact(classes.length<=1);
+      if(!classes.length)return false;
+      const c=classes[0];requireFact(c.className===className && sameActor(c.ownerTeacherId,ownerActor) && c.invitationCode);
+      state.classId=c.classId;state.invite=c.invitationCode;return true;
+    });
   }else {
     requireFact(!state.classId||classes[0].classId===state.classId);
     state.classId=classes[0].classId;state.invite=classes[0].invitationCode;
@@ -419,7 +435,11 @@ async function provision(t) {
   if(restoreRun && lessons.length) requireFact([0,1].includes(lessons[0].latestVersion));
   if(!lessons.length){
     await t.getByLabel("选择课时 JSON 文件",{exact:true}).setInputFiles(packagePath);
-    await latched(t,base,()=>btn(t,"确认导入有效课时").click());
+    await latched(t,base,()=>btn(t,"确认导入有效课时").click(),undefined,async()=>{
+      const rows=(await read(t,base)).lessons;
+      requireFact(rows.length<=1);
+      return rows.length===1 && rows[0].title===baseLessonTitle && rows[0].latestVersion===0;
+    });
     lessons=(await read(t,base)).lessons;
   }
   requireFact(lessons.length===1 && lessons[0].title===baseLessonTitle);
@@ -427,8 +447,11 @@ async function provision(t) {
   if(lessons[0].latestVersion===0){
     await btn(t.locator("article").filter({has:t.getByRole("heading",{name:baseLessonTitle,exact:true})}),"编辑课时").click();
     await btn(t,"预览学生视图").click();
-    const b=await latched(t,base+"/"+state.lessonKey+"/publish",()=>btn(t,"确认发布课时与所选任务").click());
-    requireFact(b.receipt.activityIds.length===1);state.activityId=b.receipt.activityIds[0];save();
+    await latched(t,base+"/"+state.lessonKey+"/publish",()=>btn(t,"确认发布课时与所选任务").click(),undefined,async()=>{
+      const list=(await read(t,"/api/classroom/live",{...liveBase(),choices:"1"})).choices;
+      requireFact(list.length<=1);
+      return list.length===1 && list[0].lessonKey===state.lessonKey && list[0].version===1 && list[0].questions.some(q=>q.id===question.id && q.prompt===question.prompt);
+    });
   }
   const choices=(await read(t,"/api/classroom/live",{courseId:state.courseId,classId:state.classId,choices:"1"})).choices;
   requireFact(choices.length===1 && choices[0].lessonKey===state.lessonKey && choices[0].questions.some(q=>q.id===question.id&&q.prompt===question.prompt));
@@ -457,8 +480,12 @@ async function provisionAccounts(t){
     const csv="account,displayName\n"+actors.map((a,i)=>a+","+names[i]).join("\n");
     await t.getByLabel("选择名单 CSV",{exact:true}).setInputFiles({name:"synthetic.csv",mimeType:"text/csv",buffer:Buffer.from(csv)});
     substep="preview-synthetic-accounts";
-    const preview=await latched(t,rosterPath(),()=>btn(t,"预览名单").click(),b=>b.action==="preview");
-    requireFact(preview.rows.length===2 && preview.rows.every(row=>row.status==="new"&&actors.includes(row.account)));
+    await latched(t,rosterPath(),()=>btn(t,"预览名单").click(),b=>b.action==="preview",async()=>{
+      const rows=t.getByRole("region",{name:"学生账号与首次登录",exact:true}).locator("tbody tr");
+      if(await rows.count()!==2)return false;
+      const cells=await rows.evaluateAll(rs=>rs.map(row=>[...row.querySelectorAll("td")].map(cell=>cell.textContent)));
+      return actors.every((account,i)=>cells.filter(([a,n,kind])=>a===account && n===names[i] && kind==="新增").length===1);
+    });
     state.importIntent=true;save();
     substep="import-two-synthetic-accounts";
     const b=await latched(t,rosterPath(),()=>btn(t,"确认创建学生账号").click(),b=>b.action==="import");
@@ -522,7 +549,11 @@ async function enterStudent(t,i) {
   const membership=db.memberships.find(m=>m.classId===state.classId && m.courseId===state.courseId);
   if(!membership){
     mark("submit-own-invite",p);
-    await latched(p,"/api/teaching/invite-codes/"+state.invite+"/join",()=>btn(p,"申请加入班级").click());
+    await latched(p,"/api/teaching/invite-codes/"+state.invite+"/join",()=>btn(p,"申请加入班级").click(),undefined,async()=>{
+      const v=await read(p,"/api/teaching/courses");
+      requireFact(v.receipt?.action==="list-student-courses"&&sameActor(v.receipt.actorId,a));
+      return v.memberships.filter(m=>m.courseId===state.courseId&&m.classId===state.classId&&["approved","pending-teacher-review"].includes(m.membershipStatus)).length===1;
+    });
   }else requireFact(["pending-teacher-review","approved"].includes(membership.membershipStatus));
   passed("student-"+(i+1)+"-entered-invite-flow");
   return p;
@@ -537,16 +568,20 @@ async function approveAndGroup(t,students){
   if(pendingCount){
     await teaching(t,"学生与班级");await btn(t,"查看与审批名单").click();
     await btn(t,"批准"+className+"的全部 "+pendingCount+" 条待审批申请").click();
-    const b=await latched(t,"/api/teaching/classes/"+state.classId+"/memberships/approve",()=>btn(t,"确认批准").click());
-    requireFact(b.approvedCount===pendingCount);
+    await latched(t,"/api/teaching/classes/"+state.classId+"/memberships/approve",()=>btn(t,"确认批准").click(),undefined,async()=>{
+      const rows=(await read(t,"/api/teaching/courses")).memberships.filter(m=>m.courseId===state.courseId&&m.classId===state.classId);
+      return rows.length===2 && actors.every(a=>rows.some(m=>m.studentId===a&&m.membershipStatus==="approved"));
+    });
   }
   const b={courseId:state.courseId,classId:state.classId};await teaching(t,"现场课堂");
   let view=await read(t,"/api/classroom/live",b);
   requireFact(view.groupsEnabled);
   if(!state.groupId && view.unassigned.length===2){
     requireFact(view.unassigned.every(s=>actors.includes(s.account)));
-    const split=await latched(t,"/api/teaching/courses/"+state.courseId+"/groups/auto-split",()=>btn(t,"将本班未分组学生按三人分组").click());
-    requireFact(split.groups.length===1&&split.groups[0].members.length===2);
+    await latched(t,"/api/teaching/courses/"+state.courseId+"/groups/auto-split",()=>btn(t,"将本班未分组学生按三人分组").click(),body=>body.classId===state.classId,async()=>{
+      const groups=(await read(t,"/api/teaching/courses")).learningGroups.filter(g=>g.courseId===state.courseId&&g.classId===state.classId);
+      return groups.length===1 && groups[0].members.length===2 && actors.every(a=>groups[0].members.some(m=>m.studentId===a));
+    });
   }
   view=await read(t,"/api/classroom/live",b);
   requireFact(view.groups.length===1 && view.groups[0].members===2 && view.unassigned.length===0);
@@ -578,8 +613,12 @@ async function enterLive(t,students){
     await t.getByRole("combobox",{name:"本节任务",exact:true}).selectOption(state.activityId);
     await t.getByRole("combobox",{name:"小组讨论题",exact:true}).selectOption(question.id);
     substep="submit-start";
-    const b=await latched(t,"/api/classroom/live",()=>btn(t,"开始上课").click(),b=>b.action==="start"&&b.questionId===question.id&&b.activityId===state.activityId);
-    state.sessionId=b.id;save();
+    await latched(t,"/api/classroom/live",()=>btn(t,"开始上课").click(),b=>b.action==="start"&&b.questionId===question.id&&b.activityId===state.activityId,async()=>{
+      const session=(await read(t,"/api/classroom/live",liveBase())).session;
+      if(!session)return false;
+      requireFact(session.status==="active" && session.courseId===state.courseId&&session.classId===state.classId&&session.lessonKey===state.lessonKey&&session.activityId===state.activityId&&session.questionId===question.id&&session.brief===question.prompt);
+      state.sessionId=session.id;return true;
+    });save();
   }else{
     requireFact(now.session.activityId===state.activityId&&now.session.questionId===question.id&&(!state.sessionId||state.sessionId===now.session.id));
     state.sessionId=now.session.id;save();
@@ -686,6 +725,7 @@ async function verifyAI(students,n){
   await until(async()=>{
     const group=(await room(students[0])).group;
     if(group.hostStatus==="failed" && group.messages.filter(m=>m.role==="assistant").length<n) {
+      requireFact(group.stage===["initial","revision","conclusion"][n-1]);
       if(hostRetries.has(n)) throw Error("provider-turn-failed");
       hostRetries.add(n);
       // The real host enforces a fifteen-second retry interval. Retry once
@@ -717,11 +757,16 @@ async function advance(page,stage,label,button){
     });
 }
 async function intervention(t,students){
-  if(state.passes.includes("teacher-intervention"))return;
   step="teacher-intervention";
   let v=await room(students[1]);
-  if(!v.group.messages.some(m=>m.role==="teacher"&&m.text===synthetic.guidance)) {
-    await students[1].bringToFront();mark("request-teacher-help",students[1]);if(!v.group.help) await latched(students[1],"/api/classroom/live",()=>btn(students[1],"向教师求助").click(),b=>b.action==="help");
+  const guidanceCount=v.group.messages.filter(m=>m.role==="teacher"&&m.text===synthetic.guidance).length;
+  requireFact(guidanceCount<=1);
+  if(guidanceCount===0) {
+    requireFact(v.session.status==="active");
+    await students[1].bringToFront();mark("request-teacher-help",students[1]);if(!v.group.help) await latched(students[1],"/api/classroom/live",()=>btn(students[1],"向教师求助").click(),b=>b.action==="help"&&b.sessionId===state.sessionId&&b.groupId===state.groupId,async()=>{
+      const saved=await room(students[1]);
+      return saved.session?.id===state.sessionId && saved.group?.id===state.groupId && saved.group.help===true;
+    });
     await t.bringToFront();
     const card=t.locator("article").filter({hasText:"正在请求教师帮助"});
     await expect(card).toHaveCount(1,{timeout:30000});
@@ -737,6 +782,7 @@ async function intervention(t,students){
     });
     await timed(page.close(),8000);
   }
+  v=await room(students[1]);requireFact(v.group.help===false && v.group.messages.filter(m=>m.role==="teacher" && m.text===synthetic.guidance).length===1);
   for(const p of students){await p.bringToFront();mark("verify-teacher-message",p);await expect(p.getByRole("list",{name:"讨论记录"}).getByText(synthetic.guidance,{exact:true})).toBeVisible({timeout:22000});}
   passed("teacher-intervention");
 }
@@ -761,21 +807,32 @@ async function individual(t,students){
     await p.bringToFront();mark("return-to-individual-task",p);await p.getByRole("link",{name:"返回个人任务",exact:true}).click();
     mark("verify-personal-lesson",p);
     await expect(p.getByRole("heading",{name:baseLessonTitle,exact:true})).toBeVisible();
-    let unit=await read(p,unitPath(),{activityId:state.activityId});
+    async function readUnit(){
+      const snap=await read(p,unitPath(),{activityId:state.activityId});
+      requireFact(snap.unit?.courseId===state.courseId && snap.unit.classId===state.classId &&
+        snap.unit.lessonKey===state.lessonKey && snap.activity?.id===state.activityId);
+      return snap;
+    }
+    const submitted=snap=>["submitted","accepted"].includes(snap.submission?.state) && snap.submission.currentVersion.contentText===answer;
+    const accepted=snap=>submitted(snap) && snap.submission.state==="accepted" && snap.completion.completed===true &&
+      snap.feedback.filter(f=>f.status==="released" && f.origin==="teacher" && f.submissionVersionId===snap.submission.currentVersion.id && f.feedbackText===feedback && !f.requiresRevision).length===1;
+    let unit=await readUnit();
     if(!unit.formative?.attempted){
       mark("select-formative-answer",p);await p.getByRole("radio").first().check();
       mark("submit-formative-answer",p);
-      await latched(p,"/api/learning/activities/"+state.activityId+"/formative-attempt",()=>btn(p,"提交检查").click());
+      await latched(p,"/api/learning/activities/"+state.activityId+"/formative-attempt",()=>btn(p,"提交检查").click(),undefined,async()=>{
+        const saved=await readUnit();return saved.formative?.attempted===true && saved.formative.attemptCount===1;
+      });
     }
     if(!unit.submission || unit.submission.state==="draft"){
       const text=p.getByLabel("学习产物正文",{exact:true});
       await expect(text).toBeEnabled();
       mark("write-personal-answer",p);await text.fill(answer);
       await expect(btn(p,"封存并提交")).toBeEnabled({timeout:35000});
-      mark("seal-personal-answer",p);await latched(p,"/api/learning/activities/"+state.activityId+"/submission/submit",()=>btn(p,"封存并提交").click());
+      mark("seal-personal-answer",p);await latched(p,"/api/learning/activities/"+state.activityId+"/submission/submit",()=>btn(p,"封存并提交").click(),undefined,async()=>submitted(await readUnit()));
     }
-    unit=await read(p,unitPath(),{activityId:state.activityId});
-    requireFact(["submitted","accepted"].includes(unit.submission?.state) && unit.submission.currentVersion.contentText===answer);
+    unit=await readUnit();
+    requireFact(submitted(unit) && unit.formative?.attempted && unit.formative.attemptCount===1);
     requireFact(!state.submissions[a]||state.submissions[a]===unit.submission.id);state.submissions[a]=unit.submission.id;save();
     step="individual-feedback-"+(i+1);
     if(unit.submission.state!=="accepted"){
@@ -783,8 +840,9 @@ async function individual(t,students){
       await expect(t.locator("main")).toContainText(answer,{timeout:30000});
       await t.getByLabel("教师确认反馈",{exact:true}).fill(feedback);
       for(const select of await t.locator("main select").all())await select.selectOption("met");
-      await latched(t,"/api/teaching/submissions/"+state.submissions[a]+"/decision",()=>btn(t,"发布反馈并接受").click());
+      await latched(t,"/api/teaching/submissions/"+state.submissions[a]+"/decision",()=>btn(t,"发布反馈并接受").click(),undefined,async()=>accepted(await readUnit()));
     }
+    requireFact(accepted(await readUnit()));
     // New isolated browser without cookies, genuine sign-in, then refresh.
     const c=await context(i===1),fresh=await c.newPage();pageStudents.set(fresh,i+1);
     requireFact(await login(fresh,a,studentPassword(i),personal()));
@@ -799,7 +857,9 @@ async function finish(t,student){
   step="end-and-read-back";
   if((await room(t)).session.status==="active"){
     await teaching(t,"现场课堂");await btn(t,"结束本节课堂").click();
-    await latched(t,"/api/classroom/live",()=>btn(t,"确认结束本节").click(),b=>b.action==="end"&&b.sessionId===state.sessionId);
+    await latched(t,"/api/classroom/live",()=>btn(t,"确认结束本节").click(),b=>b.action==="end"&&b.sessionId===state.sessionId,async()=>{
+      const saved=await room(student);return saved.session.id===state.sessionId && saved.session.status==="ended" && saved.group.stage==="done" && saved.group.conclusion===synthetic.conclusion;
+    });
   }
   const v=await room(student);requireFact(v.session.status==="ended"&&v.group.stage==="done"&&v.group.conclusion===synthetic.conclusion);
   await health(t);
@@ -851,7 +911,7 @@ async function closeInterrupted(t){
     try{
       await btn(t,"结束本节课堂").click();
       await latched(t,"/api/classroom/live",()=>btn(t,"确认结束本节").click(),
-        b=>b.action==="end" && b.sessionId===sessionId && b.courseId===state.courseId && b.classId===state.classId);
+        b=>b.action==="end" && b.sessionId===sessionId && b.courseId===state.courseId && b.classId===state.classId,async()=>await verify()==="ended");
     }finally{confirmedCloseSession=undefined;}
   }
   requireFact(await verify()==="ended");
