@@ -26,13 +26,17 @@ on:
         description: "Existing synthetic class to resume after an interrupted rehearsal"
         required: false
         type: string
+      close_classroom_run:
+        description: "End only this previously interrupted synthetic e2e run and verify its closed session"
+        required: false
+        type: string
   deployment_status:
 
 jobs:
   journey-smoke:
     name: Core-journey promotion gate
     # On deployment_status events, only gate successful deployments.
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.classroom_sha == '') || github.event.deployment_status.state == 'success' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.classroom_sha == '' && inputs.close_classroom_run == '') || github.event.deployment_status.state == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -94,7 +98,13 @@ jobs:
           UAIS_PILOT_EXPECTED_SHA: ${{ inputs.classroom_sha }}
           UAIS_PILOT_RUN_ID: e2e${{ github.run_id }}
           UAIS_PILOT_RESUME_RUN_ID: ${{ inputs.resume_classroom_run }}
-        run: node tests/classroom-browser/production-acceptance.cjs
+          UAIS_PILOT_CLOSE_RUN_ID: ${{ inputs.close_classroom_run }}
+        run: |
+          if [ -n "$UAIS_PILOT_CLOSE_RUN_ID" ]; then
+            node tests/classroom-browser/production-acceptance.cjs --finish-interrupted
+          else
+            node tests/classroom-browser/production-acceptance.cjs
+          fi
       - name: Retain only the redacted classroom receipt
         if: always()
         uses: actions/upload-artifact@v4

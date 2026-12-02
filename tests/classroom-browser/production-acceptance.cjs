@@ -13,8 +13,10 @@ const teacherAccount = process.env.UAIS_PILOT_TEACHER_ACCOUNT || process.env.UAI
 const teacherPassword = process.env.UAIS_PILOT_TEACHER_PASSWORD || process.env.UAIS_SMOKE_PASSWORD;
 const expected = process.env.UAIS_PILOT_EXPECTED_SHA;
 const restoreRun = process.env.UAIS_PILOT_RESUME_RUN_ID || "";
-const run = restoreRun || process.env.UAIS_PILOT_RUN_ID || crypto.randomBytes(6).toString("hex");
-const dir = path.join(os.tmpdir(),"uais-pilot-" + run);
+const finishInterrupted = process.argv.includes("--finish-interrupted");
+const closeRun = process.env.UAIS_PILOT_CLOSE_RUN_ID || "";
+const run = finishInterrupted ? closeRun : restoreRun || process.env.UAIS_PILOT_RUN_ID || crypto.randomBytes(6).toString("hex");
+const dir = path.join(os.tmpdir(),(finishInterrupted ? "uais-pilot-close-" : "uais-pilot-") + run);
 const report = path.join(dir,"state.json");
 let step = "arguments", substep = "inputs", lock, browser, state, lastHttp, lastUi, lastReason, retryAfter, ownerActor;
 const pageStudents=new WeakMap();
@@ -22,6 +24,7 @@ const pageNetwork=new WeakMap();
 const roomTimings=[];
 const credentialScheme="uais-production-pilot-hmac-v1";
 let authAttempt;
+let confirmedCloseSession;
 let diagnosticPage, diagnosticStudent=0, authExchange="none", lastExchange="none";
 function pagePath(value) {
   const pathname = new URL(value,origin).pathname;
@@ -113,6 +116,7 @@ function save(){
   fs.renameSync(scratch,report);
 }
 function openState() {
+  requireFact(process.argv.slice(2).every(arg=>arg==="--finish-interrupted") && (finishInterrupted ? /^e2e[0-9]+$/.test(closeRun) && !restoreRun : !closeRun));
   requireFact(teacherAccount && teacherPassword && /^[0-9a-f]{40}$/i.test(expected||"") && /^[a-z0-9]{8,24}$/.test(run));
   process.umask(0o077);
   try {fs.mkdirSync(dir,{mode:0o700});} catch(e) {if(e.code!=="EEXIST")throw e;}
@@ -135,6 +139,7 @@ function openState() {
 function receipt(result) {
   const safe = { origin, expectedCommit:expected, publicHealthPrefix:expected.slice(0,7), run,
     synthetic:true, students:2, groups:1, roomEntry:roomTimings, result, checkedAt:new Date().toISOString(), progress:{phase:step,substep,student:diagnosticStudent,exchange:lastExchange,status:lastHttp,reason:lastReason,auth:authExchange}, completed:[...state.passes] };
+  if(finishInterrupted) safe.mode="finish-interrupted";
   const tmp=path.join(dir,"receipt-"+crypto.randomUUID());
   fs.writeFileSync(tmp,JSON.stringify(safe,null,2),{mode:0o600,flag:"wx"});
   fs.renameSync(tmp,path.join(dir,"receipt.json"));
@@ -173,6 +178,17 @@ async function context(phone=false){
   await c.route("**/*",async route=>{
     const req=route.request(),u=new URL(req.url());
     if(!["data:","blob:"].includes(u.protocol)&&u.origin!==origin)return route.abort();
+    if(finishInterrupted && !["GET","HEAD","OPTIONS"].includes(req.method())){
+      if(req.method()!=="POST" || !["/api/auth/app-session","/api/classroom/live"].includes(u.pathname))return route.abort();
+      const body=req.postDataJSON();
+      const login=step==="teacher-authentication" && u.pathname==="/api/auth/app-session" && body?.account===teacherAccount;
+      const end=step==="close-interrupted" && confirmedCloseSession && u.pathname==="/api/classroom/live" &&
+        body?.action==="end" && body.courseId===state.courseId && body.classId===state.classId &&
+        body.sessionId===confirmedCloseSession && !body.groupId;
+      if(!login&&!end){lastUi="unrelated-write-blocked";return route.abort();}
+      if(end)confirmedCloseSession=undefined;
+      return route.continue();
+    }
     if(!["GET","HEAD","OPTIONS"].includes(req.method())&&u.pathname.startsWith("/api/")){
       const p=u.pathname;
       const course=state.courseId, cls=state.classId, activity=state.activityId;
@@ -299,7 +315,16 @@ async function openTeacher(t){
 }
 async function teaching(t,tab) {
   await t.goto(getURL("/teaching",{courseId:state.courseId,...(state.classId?{classId:state.classId}:{})}));
-  await expect(t.getByRole("combobox",{name:/^课堂课程/})).toHaveValue(state.courseId,{timeout:30000});
+  const selector=t.getByRole("combobox",{name:/^课堂课程/});
+  mark("select-exact-owned-course",t);
+  // The normal course selector establishes the target even before its first class exists.
+  await selector.selectOption({value:state.courseId},{timeout:45000});
+  await expect(selector).toHaveValue(state.courseId);
+  if(state.classId){
+    const cls=t.getByRole("combobox",{name:/^当前班级/});
+    await cls.selectOption({value:state.classId},{timeout:45000});
+    await expect(cls).toHaveValue(state.classId);
+  }
   await btn(t,tab).click();
 }
 async function provision(t) {
@@ -327,7 +352,6 @@ async function provision(t) {
   step="create-class";
   const classes=(await read(t,"/api/teaching/courses")).classes.filter(c=>c.courseId===state.courseId);
   requireFact(classes.length<=1 && classes.every(c=>c.className===className && sameActor(c.ownerTeacherId,ownerActor)));
-  if(restoreRun) requireFact(classes.length===1);
   if(!classes.length){
     requireFact(!state.classId);
     await teaching(t,"学生与班级");await btn(t,"创建班级").click();
@@ -345,7 +369,7 @@ async function provision(t) {
   let lessons=(await read(t,base)).lessons;
   requireFact(lessons.length<=1 && lessons.every(l=>l.title===baseLessonTitle));
   await teaching(t,"课时与任务");
-  if(restoreRun) requireFact(lessons.length===1 && lessons[0].latestVersion===1);
+  if(restoreRun && lessons.length) requireFact([0,1].includes(lessons[0].latestVersion));
   if(!lessons.length){
     await t.getByLabel("选择课时 JSON 文件",{exact:true}).setInputFiles(packagePath);
     await latched(t,base,()=>btn(t,"确认导入有效课时").click());
@@ -369,7 +393,7 @@ async function provisionAccounts(t){
   await teaching(t,"学生与班级");
   const roster=(await read(t,rosterPath())).accounts;
   requireFact(roster.every(a=>actors.includes(a.account)));
-  if(restoreRun && !state.importIntent) {
+  if(restoreRun && roster.length && !state.importIntent) {
     // GET /roster selects rows by course, class AND the authenticated provisioning teacher.
     // The new scheme has a distinct test-only account namespace. Active accounts
     // use normal sign-in only; the authenticated teacher can reissue unactivated ones.
@@ -381,7 +405,7 @@ async function provisionAccounts(t){
     state.importIntent=true;save();
     passed("recovered-owned-hmac-synthetic-pair");
   }
-  if(restoreRun) requireFact(roster.length===2);
+  if(restoreRun && roster.length) requireFact(roster.length===2);
   if(!roster.length){
     const csv="account,displayName\n"+actors.map((a,i)=>a+","+names[i]).join("\n");
     await t.getByLabel("选择名单 CSV",{exact:true}).setInputFiles({name:"synthetic.csv",mimeType:"text/csv",buffer:Buffer.from(csv)});
@@ -719,12 +743,65 @@ async function finish(t,student){
   await health(t);
   passed("archived-test-class");
 }
+async function closeInterrupted(t){
+  step="verify-interrupted-rehearsal";
+  const db=await read(t,"/api/teaching/courses");
+  const actor=db.receipt?.actorId;
+  requireFact(db.receipt?.action==="list-courses" && typeof actor==="string" && actor.trim());
+  const courses=db.courses.filter(c=>c.courseName===courseName);
+  requireFact(courses.length===1 && sameActor(courses[0].ownerTeacherId,actor));
+  state.courseId=courses[0].courseId;
+  const classes=db.classes.filter(c=>c.courseId===state.courseId);
+  requireFact(classes.length===1 && classes[0].className===className && sameActor(classes[0].ownerTeacherId,actor));
+  state.classId=classes[0].classId;
+  const members=db.memberships.filter(m=>m.courseId===state.courseId || m.classId===state.classId);
+  const accounts=(await read(t,rosterPath())).accounts; // metadata only
+  requireFact(accounts.length===2 && members.length===2 && actors.every((id,i)=>
+    accounts.filter(a=>a.account===id && a.displayName===names[i] && a.activated===true).length===1 &&
+    members.filter(m=>m.studentId===id && m.membershipStatus==="approved" && m.courseId===state.courseId && m.classId===state.classId).length===1));
+  const lessons=(await read(t,"/api/teaching/courses/"+state.courseId+"/lessons")).lessons;
+  const choices=(await read(t,"/api/classroom/live",{...liveBase(),choices:"1"})).choices;
+  requireFact(lessons.length===1 && lessons[0].title===baseLessonTitle && lessons[0].latestVersion===1 &&
+    choices.length===1 && choices[0].lessonKey===lessons[0].lessonKey && choices[0].version===1 &&
+    choices[0].questions.some(q=>q.id===question.id && q.prompt===question.prompt));
+  const history=(await read(t,"/api/classroom/live",{...liveBase(),history:"1"})).sessions;
+  requireFact(history.length===1 && history[0].id && history[0].activityId===choices[0].activityId);
+  const sessionId=history[0].id;
+  const verify=async()=>{
+    const view=await read(t,"/api/classroom/live",{...liveBase(),sessionId});
+    const s=view.session;
+    requireFact(view.role==="teacher" && view.unassigned.length===0 && view.groups.length===1 && view.groups[0].members===2 &&
+      s?.id===sessionId && s.courseId===state.courseId && s.classId===state.classId && s.lessonKey===choices[0].lessonKey &&
+      s.activityId===choices[0].activityId && s.version===1 && s.lessonTitle===baseLessonTitle && s.questionId===question.id &&
+      s.brief===question.prompt && ["active","ended"].includes(s.status));
+    return s.status;
+  };
+  const before=await verify();
+  passed("exact-owned-synthetic-class-roster-lesson-session");
+  if(before==="active"){
+    await teaching(t,"现场课堂");
+    await expect(t.getByRole("combobox",{name:/^当前班级/})).toHaveValue(state.classId);
+    await health(t);
+    requireFact(await verify()==="active");
+    step="close-interrupted";confirmedCloseSession=sessionId;
+    try{
+      await btn(t,"结束本节课堂").click();
+      await latched(t,"/api/classroom/live",()=>btn(t,"确认结束本节").click(),
+        b=>b.action==="end" && b.sessionId===sessionId && b.courseId===state.courseId && b.classId===state.classId);
+    }finally{confirmedCloseSession=undefined;}
+  }
+  requireFact(await verify()==="ended");
+  await health(t);
+  step="interrupted-rehearsal-ended";passed(before==="active"?"teacher-closed-interrupted-rehearsal":"already-ended-readback");
+  receipt("ended");status("ENDED verified synthetic rehearsal "+run);
+}
 async function main(){
   openState();status("Run "+run+" ("+expected.slice(0,7)+")");
   browser=await chromium.launch({headless:true});
   const c=await context(),t=await c.newPage();
   step="canonical-version-health";await health(t);passed(step);
   step="teacher-authentication";await openTeacher(t);
+  if(finishInterrupted){await closeInterrupted(t);return;}
   await provision(t);await provisionAccounts(t);
   step="two-student-first-login";const students=[];
   for(let i=0;i<2;i++) students.push(await enterStudent(t,i));
