@@ -30,13 +30,17 @@ on:
         description: "End only this previously interrupted synthetic e2e run and verify its closed session"
         required: false
         type: string
+      capture_public_key:
+        description: "Base64 public key for a read-only screenshot of the archived synthetic mathematics class"
+        required: false
+        type: string
   deployment_status:
 
 jobs:
   journey-smoke:
     name: Core-journey promotion gate
     # On deployment_status events, only gate successful deployments.
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.classroom_sha == '' && inputs.close_classroom_run == '') || github.event.deployment_status.state == 'success' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.classroom_sha == '' && inputs.close_classroom_run == '' && inputs.capture_public_key == '') || github.event.deployment_status.state == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -76,7 +80,7 @@ jobs:
 
   classroom:
     name: Production classroom browser rehearsal
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.base_url == 'https://www.uais.top' && inputs.classroom_sha != '' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.base_url == 'https://www.uais.top' && inputs.classroom_sha != '' && inputs.capture_public_key == '' }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -113,3 +117,53 @@ jobs:
           path: /tmp/uais-pilot-*/receipt.json
           if-no-files-found: ignore
           retention-days: 7
+
+  review-screenshots:
+    name: Read the archived synthetic classroom
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.base_url == 'https://www.uais.top' && inputs.capture_public_key != '' && inputs.classroom_sha == 'e2d5e3b8257fc0353f6b167245aff706c647cb68' && inputs.close_classroom_run == '' && inputs.resume_classroom_run == '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx --no-install playwright install --with-deps chromium
+      - name: Open teacher and learner views of the closed class
+        env:
+          UAIS_PILOT_TEACHER_ACCOUNT: ${{ secrets.UAIS_SMOKE_ACCOUNT }}
+          UAIS_PILOT_TEACHER_PASSWORD: ${{ secrets.UAIS_SMOKE_PASSWORD }}
+          UAIS_PILOT_EXPECTED_SHA: ${{ inputs.classroom_sha }}
+          UAIS_CAPTURE_DIR: ${{ runner.temp }}/review-captures
+        run: node tests/classroom-browser/capture-archive.cjs
+      - name: Encrypt the screenshots for local document preparation
+        env:
+          CAPTURE_PUBLIC_KEY: ${{ inputs.capture_public_key }}
+        run: |
+          set -eo pipefail
+          umask 077
+          tar -C "$RUNNER_TEMP/review-captures" -czf "$RUNNER_TEMP/review-captures.tgz" .
+          node <<'NODE'
+          const { readFileSync, writeFileSync } = require('node:fs');
+          const { randomBytes, createCipheriv, publicEncrypt, createPublicKey } = require('node:crypto');
+          const dir = process.env.RUNNER_TEMP;
+          const publicKey = createPublicKey(Buffer.from(process.env.CAPTURE_PUBLIC_KEY,'base64'));
+          if (publicKey.asymmetricKeyType !== 'rsa' || publicKey.asymmetricKeyDetails.modulusLength < 3072) throw Error('RSA recipient required');
+          const key = randomBytes(32), iv = randomBytes(12);
+          const cipher = createCipheriv('aes-256-gcm',key,iv);
+          const data = Buffer.concat([cipher.update(readFileSync(dir+'/review-captures.tgz')),cipher.final()]);
+          const wrapped = publicEncrypt({key:publicKey,oaepHash:'sha256'},key);
+          writeFileSync(dir+'/review-captures.enc', JSON.stringify({wrapped:wrapped.toString('base64'),iv:iv.toString('base64'),tag:cipher.getAuthTag().toString('base64'),data:data.toString('base64')}),{mode:0o600});
+          NODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sealed-classroom-review
+          path: ${{ runner.temp }}/review-captures.enc
+          if-no-files-found: error
+          retention-days: 1
