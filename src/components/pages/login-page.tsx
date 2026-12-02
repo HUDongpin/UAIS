@@ -19,6 +19,7 @@ import { UserCircle } from "@phosphor-icons/react/dist/ssr/UserCircle";
 import { UsersThree } from "@phosphor-icons/react/dist/ssr/UsersThree";
 import { useAppPreferences } from "@/components/providers/app-preferences";
 import { copy } from "@/i18n/copy";
+import { useAuthFormReady } from "@/lib/auth/use-auth-form-ready";
 import {
   resolveLocalizedFailure,
   type FailureReasonResponseBody,
@@ -43,6 +44,7 @@ const loginCopy = {
     accountPlaceholder: "教师账号、学生账号或注册邮箱",
     passwordLabel: "密码",
     passwordPlaceholder: "请输入密码",
+    preparing: "正在加载登录表单…",
     submit: "立即登录",
     submitting: "正在登录",
     showPassword: "显示密码",
@@ -84,6 +86,7 @@ const loginCopy = {
     accountPlaceholder: "Teacher account, student account, or registered email",
     passwordLabel: "Password",
     passwordPlaceholder: "Enter password",
+    preparing: "Loading sign-in form…",
     submit: "Log In",
     submitting: "Signing in",
     showPassword: "Show password",
@@ -139,6 +142,7 @@ export function LoginPage({
 }: LoginPageProps = {}) {
   const { locale, toggleLocale } = useAppPreferences();
   const t = loginCopy[locale];
+  const ready = useAuthFormReady();
   const [account, setAccount] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -191,6 +195,7 @@ export function LoginPage({
   const handleSubmit = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
+      if (!ready || submitting) return;
       setFailure(undefined);
 
       if (!account.trim() || !password) {
@@ -265,6 +270,8 @@ export function LoginPage({
       locale,
       navigateAfterLogin,
       password,
+      ready,
+      submitting,
       t.emptyError,
       t.invalidError,
       t.serverError,
@@ -326,6 +333,7 @@ export function LoginPage({
 
             <form
               onSubmit={handleSubmit}
+              aria-busy={!ready || submitting}
               className="mt-5 space-y-4 sm:mt-7 sm:space-y-5"
               noValidate
             >
@@ -341,6 +349,7 @@ export function LoginPage({
                   />
                   <input
                     id="uais-login-account"
+                    disabled={!ready}
                     value={account}
                     onChange={(event) => {
                       setAccount(event.target.value);
@@ -348,7 +357,7 @@ export function LoginPage({
                     }}
                     aria-invalid={failure ? true : undefined}
                     aria-describedby={failure ? "uais-login-error" : undefined}
-                    className="h-14 w-full rounded-lg border border-[#c8d9f5] bg-white pl-12 pr-4 text-base font-medium text-[#18213a] outline-none transition placeholder:text-[#8794aa] focus:border-[#1f6feb] focus:ring-4 focus:ring-[#1f6feb]/15 dark:border-[#31507a] dark:bg-[#111c2e] dark:text-[#eef6ff] dark:placeholder:text-[#8ea2bd]"
+                    className="h-14 w-full rounded-lg border border-[#c8d9f5] disabled:cursor-wait disabled:opacity-60 bg-white pl-12 pr-4 text-base font-medium text-[#18213a] outline-none transition placeholder:text-[#8794aa] focus:border-[#1f6feb] focus:ring-4 focus:ring-[#1f6feb]/15 dark:border-[#31507a] dark:bg-[#111c2e] dark:text-[#eef6ff] dark:placeholder:text-[#8ea2bd]"
                     autoComplete="username"
                     // A student typing an address on a phone should get the
                     // email keyboard and no autocapitalisation - the identifier
@@ -376,6 +385,7 @@ export function LoginPage({
                   />
                   <input
                     id="uais-login-password"
+                    disabled={!ready}
                     value={password}
                     onChange={(event) => {
                       setPassword(event.target.value);
@@ -383,13 +393,14 @@ export function LoginPage({
                     }}
                     aria-invalid={failure ? true : undefined}
                     aria-describedby={failure ? "uais-login-error" : undefined}
-                    className="h-14 w-full rounded-lg border border-[#c8d9f5] bg-white pl-12 pr-12 text-base font-medium text-[#18213a] outline-none transition placeholder:text-[#8794aa] focus:border-[#1f6feb] focus:ring-4 focus:ring-[#1f6feb]/15 dark:border-[#31507a] dark:bg-[#111c2e] dark:text-[#eef6ff] dark:placeholder:text-[#8ea2bd]"
+                    className="h-14 w-full rounded-lg border border-[#c8d9f5] disabled:cursor-wait disabled:opacity-60 bg-white pl-12 pr-12 text-base font-medium text-[#18213a] outline-none transition placeholder:text-[#8794aa] focus:border-[#1f6feb] focus:ring-4 focus:ring-[#1f6feb]/15 dark:border-[#31507a] dark:bg-[#111c2e] dark:text-[#eef6ff] dark:placeholder:text-[#8ea2bd]"
                     autoComplete="current-password"
                     placeholder={t.passwordPlaceholder}
                     type={showPassword ? "text" : "password"}
                   />
                   <button
                     type="button"
+                    disabled={!ready}
                     onClick={() => setShowPassword((current) => !current)}
                     className="absolute right-3 top-1/2 inline-flex size-9 -translate-y-1/2 items-center justify-center rounded-full text-[#6a7892] outline-none transition hover:bg-[#eef4ff] hover:text-[#1f6feb] focus-visible:ring-2 focus-visible:ring-[#1f6feb] dark:hover:bg-[#1b2c49]"
                     // Was Chinese-only, so an English-locale screen reader
@@ -443,11 +454,11 @@ export function LoginPage({
 
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={!ready || submitting}
                 aria-busy={submitting}
-                className="inline-flex h-14 w-full items-center justify-center rounded-xl bg-[#1f6feb] px-6 text-base font-bold text-white shadow-[0_14px_34px_rgba(31,111,235,0.25)] outline-none transition hover:bg-[#1557c0] active:translate-y-px focus-visible:ring-4 focus-visible:ring-[#1f6feb]/25"
+                className="inline-flex h-14 w-full items-center justify-center rounded-xl bg-[#1f6feb] px-6 text-base font-bold disabled:cursor-wait disabled:opacity-60 text-white shadow-[0_14px_34px_rgba(31,111,235,0.25)] outline-none transition hover:bg-[#1557c0] active:translate-y-px focus-visible:ring-4 focus-visible:ring-[#1f6feb]/25"
               >
-                {submitting ? t.submitting : t.submit}
+                {!ready ? t.preparing : submitting ? t.submitting : t.submit}
               </button>
 
               <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-[#69758d] dark:text-[#aebeda]">
