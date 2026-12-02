@@ -69,21 +69,7 @@ async function archiveMathTurn(p, list, messages) {
   await expect(previous).toContainText(messages[i-1].text);
   await expect(reply).toContainText(messages[i].text);
   await expect(reply).toContainText("数学助教 · AI");
-  await list.scrollIntoViewIfNeeded();
-  await previous.evaluate(el=>{
-    const pane=el.parentElement;
-    pane.scrollTop+=el.getBoundingClientRect().top-pane.getBoundingClientRect().top;
-  });
-  const clip=await list.evaluate((pane,index)=>{
-    const a=pane.children[index-1].getBoundingClientRect(), b=pane.children[index].getBoundingClientRect();
-    const bounds=pane.getBoundingClientRect(), y=Math.max(a.top,bounds.top), bottom=Math.min(b.bottom,bounds.bottom);
-    if (y>a.top+2 || bottom<b.bottom-2 || bottom-y<50) return null;
-    return {x:Math.ceil(Math.max(a.left,bounds.left)+window.scrollX),y:Math.ceil(y+window.scrollY),
-      width:Math.floor(Math.min(a.width,b.width,bounds.width)),height:Math.floor(bottom-y)};
-  },i);
-  if(!clip) return capture(p,reply,"ai-math-reply.png","已结课现场课堂中实际保存的数学助教阶段追问");
-  const png=await p.screenshot({clip,animations:"disabled",caret:"hide",timeout:30000});
-  await saveShot(p,"ai-math-reply.png","现场课堂已保存的学生原话与随后一条数学助教阶段追问；非一般聊天室提问的答复",png);
+  await capture(p,reply,"ai-math-reply.png","已结课现场课堂中的一条真实数学助教追问；回复引用小组刚提交的判断");
 }
 
 async function composeAiQuestion(p, base, group, personal) {
@@ -135,18 +121,13 @@ async function learningGuide(p) {
   const form=field.locator("xpath=ancestor::form[1]");
   await expect(field).toBeEnabled();
   await field.fill("我该如何区分归纳假设与要证明的结论？");
-  // Capture the three original guide buttons together with the immediately
-  // following form. Leave unrelated course material and the top menus outside.
-  const buttons=form.locator("xpath=preceding-sibling::div[1]");
-  await expect(buttons.getByRole("button")).toHaveCount(3);
-  await form.scrollIntoViewIfNeeded();await p.evaluate(()=>document.fonts.ready);
-  const clip=await form.evaluate(f=>{
-    const a=f.previousElementSibling.getBoundingClientRect(),b=f.getBoundingClientRect();
-    return {x:Math.ceil(Math.min(a.left,b.left)+scrollX),y:Math.ceil(a.top+scrollY),
-      width:Math.floor(Math.max(a.right,b.right)-Math.min(a.left,b.left)),height:Math.floor(b.bottom-a.top)};
-  });
-  const png=await p.screenshot({clip,animations:"disabled",caret:"hide",timeout:30000});
-  await saveShot(p,"ai-learning-guide.png","登录学生在通用学习页看到的三类助教和提问框，示例草稿未发送",png);
+  const panel=form.locator("xpath=..");
+  await expect(panel.getByRole("log",{name:"智能导学对话",exact:true})).toBeVisible();
+  for(const name of ["学习顾问","概念解读","代码助手"]){
+    await expect(panel.getByRole("button",{name:new RegExp(name)})).toBeVisible();
+  }
+  await expect(panel.getByRole("button",{name:"发送",exact:true})).toBeVisible();
+  await capture(p,panel,"ai-learning-guide.png","学生通用学习页面的智能导学面板，含提示问题、三个角色及未发送的提问草稿");
 }
 
 async function main() {
