@@ -44,12 +44,13 @@ test("pending image IndexedDB queue retains acknowledged progress across reloads
         classId: "class",
         activityId: "activity",
       };
+      const queuedAt = Date.now();
       const pending = ["one", "two", "three"].map((name) => ({
         scope: { ...scope, submissionVersionId: null },
         clientAttachmentId: name,
         blob: new Blob([name], { type: "image/png" }),
         name,
-        updatedAt: Date.now(),
+        updatedAt: queuedAt,
         draftRevision: 0,
       }));
       for (const record of pending)

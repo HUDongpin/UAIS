@@ -60,8 +60,8 @@ import {
   type LearningChatroomController,
 } from "./use-learning-chatroom";
 
-export function LearningChatroomPage() {
-  return <HumanAiChatroom />;
+export function LearningChatroomPage({ returnHref }: { returnHref?: string } = {}) {
+  return <HumanAiChatroom returnHref={returnHref} />;
 }
 
 // Retained as a named export because `learning-page.tsx` re-exports it; the old
@@ -69,6 +69,7 @@ export function LearningChatroomPage() {
 // full-page chatroom component.
 type HumanAiChatroomProps = {
   summary?: string;
+  returnHref?: string;
 };
 
 // Agent hues per the approved design: research violet, methods teal, math amber,
@@ -171,7 +172,7 @@ function SignInHandoffLink({ label }: { label: string }) {
   );
 }
 
-export function HumanAiChatroom({ summary }: HumanAiChatroomProps) {
+export function HumanAiChatroom({ summary, returnHref }: HumanAiChatroomProps) {
   const room = useLearningChatroom();
   const { locale, t } = room;
   // Scrolling is presentation, so the element ref stays in the view: keeping it
@@ -240,7 +241,7 @@ export function HumanAiChatroom({ summary }: HumanAiChatroomProps) {
 
   return (
     <div className="relative left-1/2 -my-6 w-screen -translate-x-1/2 bg-[var(--background)] px-3 py-4 text-[var(--foreground)] sm:px-4 lg:px-5">
-      <RoomHeader room={room} summary={summary} />
+      <RoomHeader room={room} summary={summary} returnHref={returnHref} />
 
       {room.resolution.status === "select" ? (
         <CoursePicker room={room} options={room.resolution.options} />
@@ -385,9 +386,11 @@ export function HumanAiChatroom({ summary }: HumanAiChatroomProps) {
 function RoomHeader({
   room,
   summary,
+  returnHref,
 }: {
   room: LearningChatroomController;
   summary?: string;
+  returnHref?: string;
 }) {
   const { t } = room;
   const courseChipClassName =
@@ -411,7 +414,7 @@ function RoomHeader({
     >
       <div className="min-w-0">
         <Link
-          href="/learning"
+          href={returnHref ?? "/learning"}
           className="inline-flex h-11 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] px-3 text-xs font-semibold text-[var(--foreground)] outline-none transition hover:bg-[var(--surface-soft)] active:translate-y-px focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
         >
           <ArrowLeft size={15} weight="bold" aria-hidden="true" />

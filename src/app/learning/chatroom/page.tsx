@@ -1,3 +1,4 @@
+import { createLearningReturnPath } from "@/lib/auth/login-return-path";
 import type { Metadata } from "next";
 import { LearningChatroomPage } from "@/components/pages/learning-page-chatroom";
 import type { Locale } from "@/i18n/copy";
@@ -10,7 +11,8 @@ const metadataByLocale = {
   },
   "en-US": {
     title: "Human-AI Chatroom | UAIS",
-    description: "Student group chat with AI agents, export, and share workflows.",
+    description:
+      "Student group chat with AI agents, export, and share workflows.",
   },
 } satisfies Record<Locale, Metadata>;
 
@@ -18,6 +20,22 @@ export function generateMetadata(): Promise<Metadata> {
   return getLocalizedRouteMetadata(metadataByLocale);
 }
 
-export default function Page() {
-  return <LearningChatroomPage />;
+export default async function Page({
+  searchParams,
+}: {
+  searchParams?: Promise<Record<string, string | string[] | undefined>>;
+} = {}) {
+  const query = (await searchParams) ?? {};
+  const value = (key: string) =>
+    typeof query[key] === "string" ? query[key] : undefined;
+  return (
+    <LearningChatroomPage
+      returnHref={createLearningReturnPath({
+        courseId: value("courseId"),
+        classId: value("classId"),
+        lessonKey: value("lessonKey"),
+        activityId: value("activityId"),
+      })}
+    />
+  );
 }

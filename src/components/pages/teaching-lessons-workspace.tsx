@@ -169,7 +169,11 @@ export function TeachingLessonsWorkspace({
     if (importError) setError(importError);
   }
   async function importSaved(
-    source: "saved-unit-draft" | "blank" = "saved-unit-draft",
+    source:
+      | "saved-unit-draft"
+      | "blank"
+      | "natural-numbers"
+      | "induction" = "saved-unit-draft",
   ) {
     setBusy(true);
     setError("");
@@ -211,6 +215,34 @@ export function TeachingLessonsWorkspace({
           {zh ? "刷新课时" : "Refresh lessons"}
         </button>
       </header>
+      <section className="rounded-xl border border-[var(--border)] p-4">
+        <h3 className="font-semibold">
+          {zh ? "数学课例" : "Mathematics lesson templates"}
+        </h3>
+        <p className="mt-1 text-sm text-[var(--muted)]">
+          {zh
+            ? "选用课例后，可以修改材料和任务，再发布给班级。"
+            : "Choose a template, adapt its materials and tasks, then publish it to your class."}
+        </p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            className={button}
+            disabled={busy}
+            onClick={() => void importSaved("natural-numbers")}
+          >
+            {zh
+              ? "使用课例：自然数、后继与计数"
+              : "Use natural numbers, successors and counting"}
+          </button>
+          <button
+            className={button}
+            disabled={busy}
+            onClick={() => void importSaved("induction")}
+          >
+            {zh ? "使用课例：数学归纳法" : "Use mathematical induction"}
+          </button>
+        </div>
+      </section>
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
         <label className="block font-semibold">
           {zh ? "选择课时 JSON 文件" : "Select lesson JSON files"}

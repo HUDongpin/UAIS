@@ -1,5 +1,7 @@
 "use client";
 
+import { ClassroomLiveEntry } from "./classroom-live-entry";
+
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowRight } from "@phosphor-icons/react/dist/ssr/ArrowRight";
@@ -540,6 +542,7 @@ export function StudentDashboardPage() {
                           {plazaCopy.membershipClosedNote}
                         </p>
                       ) : null}
+                      {membership.membershipStatus === "approved" && <ClassroomLiveEntry courseId={membership.courseId} classId={membership.classId} />}
                       {membership.membershipStatus === "approved" ? (
                         <Link
                           href={createStudentMembershipLearningHref(membership)}

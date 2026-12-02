@@ -15,6 +15,8 @@ import { readTeachingUnitDraft } from "@/lib/server/teaching-unit-draft-store";
 import { resolveTeachingCourseManagementDataDir } from "@/lib/server/teaching-course-management-store";
 import { ClassroomRecordRetentionError } from "@/lib/server/classroom-record-retention-store";
 import { isSameOriginClassroomRequest } from "@/lib/server/classroom-request-origin";
+import naturalNumbersPackage from "../../../data/classroom-lessons/01-natural-numbers.json";
+import inductionPackage from "../../../data/classroom-lessons/02-induction.json";
 
 type Context = { params: Promise<{ courseId: string; lessonKey?: string }> };
 type Dependencies = {
@@ -144,6 +146,9 @@ export function createTeacherLessonsHandler(
           }),
         );
       let imported = input.package;
+      // Keep the original packages, including the teacher guides, on the server.
+      if (input.source === "natural-numbers") imported = naturalNumbersPackage;
+      if (input.source === "induction") imported = inductionPackage;
       if (input.source === "blank") {
         imported = {
           schemaVersion: 1,

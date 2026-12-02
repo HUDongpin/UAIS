@@ -7,6 +7,9 @@ import {
   createLoginHandoffHref,
 } from "@/lib/auth/login-return-path";
 import type { ClassroomStudentLesson } from "@/lib/classroom-lessons/domain";
+import { ClassroomLiveEntry } from "./classroom-live-entry";
+import { liveReadUrl } from "./use-classroom-live";
+import type { LiveView } from "@/lib/classroom-live/domain";
 import { LessonMaterials } from "./classroom-lesson-materials";
 import { LearningPracticePanel } from "./learning-practice-panel";
 import { classroomLessonError } from "./teaching-lessons-workspace";
@@ -38,6 +41,7 @@ export function ClassroomCourseRouter({
   const zh = locale === "zh-CN";
   const [list, setList] = useState<LessonList>();
   const [lesson, setLesson] = useState<ClassroomStudentLesson>();
+  const [defaultActivity, setDefaultActivity] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
@@ -63,13 +67,38 @@ export function ClassroomCourseRouter({
         };
         if (cancelled) return;
         setList(entries);
-        const selected = lessonKey ?? entries.lessons[0]?.lessonKey;
+        // Respect explicit personal-task and archived-version links. An unqualified
+        // class entry opens the teacher's live assignment when one is running.
+        let current: LiveView["session"] = null;
+        if (
+          !lessonKey &&
+          !activityId &&
+          entries.classId &&
+          entries.lessons.length > 0
+        ) {
+          try {
+            const result = await fetch(
+              liveReadUrl({ courseId, classId: entries.classId }, locale),
+              { cache: "no-store" },
+            );
+            if (result.ok) {
+              const live: LiveView = await result.json();
+              if (live.session?.status === "active") current = live.session;
+            }
+          } catch {
+            /* Previously published materials remain available. */
+          }
+        }
+        if (cancelled) return;
+        const selected =
+          lessonKey ?? current?.lessonKey ?? entries.lessons[0]?.lessonKey;
         if (!selected) {
           setLoading(false);
           return;
         }
         query.set("classId", entries.classId);
-        if (activityId) query.set("activityId", activityId);
+        const taskId = activityId ?? current?.activityId;
+        if (taskId) query.set("activityId", taskId);
         const itemResponse = await fetch(
           `${base}/${encodeURIComponent(selected)}?${query}`,
           { cache: "no-store", headers: { accept: "application/json" } },
@@ -77,7 +106,10 @@ export function ClassroomCourseRouter({
         const item = await itemResponse.json();
         if (!itemResponse.ok || !item.lesson)
           throw Error(item.reasonCode ?? "published-classroom-lesson-required");
-        if (!cancelled) setLesson(item.lesson);
+        if (!cancelled) {
+          setLesson(item.lesson);
+          setDefaultActivity(taskId);
+        }
       } catch (caught) {
         if (!cancelled) setError((caught as Error).message);
       } finally {
@@ -88,10 +120,10 @@ export function ClassroomCourseRouter({
     return () => {
       cancelled = true;
     };
-  }, [courseId, classId, lessonKey, activityId, retry]);
+  }, [courseId, classId, lessonKey, activityId, retry, locale]);
   if (!loading && !error && list?.lessons.length === 0 && !lessonKey && legacy)
     return legacy;
-  const activeActivity = activityId ?? lesson?.tasks[0]?.id;
+  const activeActivity = activityId ?? defaultActivity ?? lesson?.tasks[0]?.id;
   const returnPath = createLearningReturnPath({
     courseId,
     classId: lesson?.classId ?? classId,
@@ -113,11 +145,17 @@ export function ClassroomCourseRouter({
         </div>
         <Link
           className="font-semibold text-[var(--accent)] underline"
-          href={`/learning/chatroom?${new URLSearchParams({ courseId, ...((lesson?.classId ?? classId) ? { classId: lesson?.classId ?? classId ?? "" } : {}) })}`}
+          href={returnPath.replace("/learning?", "/learning/chatroom?")}
         >
           {zh ? "进入课堂讨论" : "Open classroom discussion"}
         </Link>
       </header>
+      {(lesson?.classId ?? classId) && (
+        <ClassroomLiveEntry
+          courseId={courseId}
+          classId={(lesson?.classId ?? classId)!}
+        />
+      )}
       {error ? (
         <div
           role="alert"

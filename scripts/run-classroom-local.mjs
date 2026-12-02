@@ -10,6 +10,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import postgres from "postgres";
 import { hashAccountPassword } from "./lib/uais-account-provisioning.mjs";
+import { startClassroomMathHostFixture } from "./lib/classroom-math-host-fixture.mjs";
 
 export function createClassroomLocalEnv({ baseEnv, fileEnvNames, databaseUrl, appSecret, teacherSecret, fixturePath }) {
   const env = Object.fromEntries(["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SHELL"].flatMap(key => baseEnv[key] ? [[key, baseEnv[key]]] : []));
@@ -69,6 +70,7 @@ async function main() {
   env.UAIS_CLASSROOM_BASE_URL = baseUrl;
   if (dev) env.NODE_ENV = "development";
   let app;
+  let mathHost;
   let postgresStarted = false;
   let stop;
   const stopped = new Promise(resolveStopped => { stop = resolveStopped; });
@@ -94,7 +96,11 @@ async function main() {
     await mkdir(join(root, ".scratch"), { recursive: true });
     await writeFile(join(root, ".scratch", "classroom-active.json"), JSON.stringify({ baseUrl, fixturePath, runtime, localOnly: true }), { mode: 0o600 });
     if (!dev) await run("npm", ["run", "build"], { env });
-    console.log(`Classroom isolated runtime: ${baseUrl}; synthetic accounts only; provider credentials disabled.`);
+    mathHost = await startClassroomMathHostFixture();
+    env.DEEPSEEK_BASE_URL = mathHost.baseUrl;
+    env.DEEPSEEK_API_KEY = "loopback-classroom-fixture";
+    env.DASHSCOPE_API_KEY = "";
+    console.log(`Classroom isolated runtime: ${baseUrl}; synthetic accounts and loopback Math TA fixture.`);
     app = spawn("npm", dev ? ["run", "dev", "--", "--webpack", "--hostname", "127.0.0.1", "--port", String(appPort)] : ["run", "start", "--", "--hostname", "127.0.0.1", "--port", String(appPort)], { env, stdio: "inherit", detached: true });
     const deadline = Date.now() + 120_000;
     let ready = false;
@@ -107,6 +113,7 @@ async function main() {
     else await run("npx", ["playwright", "test", "--config=playwright.classroom.config.ts"], { env });
   } finally {
     if (app?.pid) { try { process.kill(-app.pid, "SIGTERM"); } catch { /* Already stopped. */ } }
+    if (mathHost) await mathHost.close();
     if (postgresStarted) await run("pg_ctl", ["-D", dataDir, "-m", "fast", "stop"], { stdio: "ignore" }).catch(() => {});
     process.off("SIGINT", onSignal); process.off("SIGTERM", onSignal);
     console.log("Classroom test processes stopped; local evidence retained. No remote service was used.");

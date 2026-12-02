@@ -40,7 +40,7 @@ describe("B-19/B-20 performance and accessibility baseline", () => {
     {
       path: "src/app/learning/chatroom/page.tsx",
       module: "@/components/pages/learning-page-chatroom",
-      element: "<LearningChatroomPage />",
+      element: "<LearningChatroomPage",
     },
   ];
 

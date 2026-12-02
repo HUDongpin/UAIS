@@ -10,7 +10,8 @@ const metadataByLocale = {
   },
   "en-US": {
     title: "My Teaching | UAIS",
-    description: "Teacher workspace for courses, classes, content, AI agents, and data.",
+    description:
+      "Teacher workspace for courses, classes, content, AI agents, and data.",
   },
 } satisfies Record<Locale, Metadata>;
 
@@ -18,6 +19,18 @@ export function generateMetadata(): Promise<Metadata> {
   return getLocalizedRouteMetadata(metadataByLocale);
 }
 
-export default function Page() {
-  return <TeachingPage />;
+export default async function Page({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const query = await searchParams;
+  const entry = {
+    courseId: typeof query.courseId === "string" ? query.courseId : undefined,
+    classId: typeof query.classId === "string" ? query.classId : undefined,
+    sessionId:
+      typeof query.sessionId === "string" ? query.sessionId : undefined,
+  };
+  if (!entry.courseId || !entry.classId) return <TeachingPage />;
+  return <TeachingPage key={JSON.stringify(entry)} entry={entry} />;
 }

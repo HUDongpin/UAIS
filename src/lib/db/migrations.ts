@@ -109,6 +109,11 @@ export const UAIS_CORE_DATABASE_MIGRATIONS = [
   { version: "0014_classroom_accounts", path: "migrations/0014_classroom_accounts.sql", tables: ["uais_classroom_account_onboarding"] },
   { version: "0015_classroom_chat_retention", path: "migrations/0015_classroom_chat_retention.sql", tables: ["uais_learning_chatroom_messages", "uais_course_record_retention"] },
   { version: "0016_classroom_submission_images", path: "migrations/0016_classroom_submission_images.sql", tables: ["uais_submission_attachments"] },
+  {
+    version: "0017_classroom_live",
+    path: "migrations/0017_classroom_live.sql",
+    tables: ["uais_classroom_live_sessions", "uais_classroom_live_groups", "uais_classroom_live_messages"],
+  },
 ] as const;
 
 export type UaisCoreDatabaseMigrationVersion =

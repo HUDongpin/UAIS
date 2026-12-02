@@ -101,6 +101,7 @@ export function LearningGroupManager({
   classes,
   membershipsByClass,
   groups,
+  fixedClassId,
   status,
   isOpen,
   locale,
@@ -118,6 +119,7 @@ export function LearningGroupManager({
   classes: TeacherClassItem[];
   membershipsByClass: Record<string, TeacherClassMembershipItem[]>;
   groups: TeachingLearningGroupItem[];
+  fixedClassId?: string;
   status?: string;
   isOpen: boolean;
   locale: Locale;
@@ -513,6 +515,7 @@ export function LearningGroupManager({
         <LearningGroupDialog
           course={course}
           classes={classes}
+          fixedClassId={fixedClassId}
           approvedMembers={approvedMembers}
           groupNamesByStudentId={groupNamesByStudentId}
           locale={locale}
@@ -573,6 +576,7 @@ function resolveLearningGroupClassName(
 export function LearningGroupDialog({
   course,
   classes,
+  fixedClassId,
   approvedMembers,
   groupNamesByStudentId,
   group,
@@ -588,6 +592,7 @@ export function LearningGroupDialog({
 }: {
   course: TeacherCourse;
   classes: TeacherClassItem[];
+  fixedClassId?: string;
   approvedMembers: ApprovedCourseMember[];
   // Group name per already-grouped student id; the picker badges them and, for a
   // new group, refuses to select them at all.
@@ -602,7 +607,7 @@ export function LearningGroupDialog({
   const t = copy[locale].teaching;
   const isEditing = Boolean(group);
   const [groupName, setGroupName] = useState(group?.groupName ?? suggestedGroupName ?? "");
-  const [classId, setClassId] = useState(group?.classId ?? "");
+  const [classId, setClassId] = useState(group?.classId ?? fixedClassId ?? "");
   const [selectedMemberIds, setSelectedMemberIds] = useState<string[]>(
     () => group?.members.map((member) => member.studentId) ?? suggestedMemberIds ?? [],
   );
@@ -731,7 +736,7 @@ export function LearningGroupDialog({
             />
           </div>
 
-          {isEditing ? null : (
+          {isEditing || fixedClassId ? null : (
             <div>
               <label
                 htmlFor="learning-group-class"

@@ -74,6 +74,8 @@ Each UAIS unit should follow a repeatable learning loop:
 6. Revise: require learners to improve the artifact after feedback.
 7. Reflect: record what changed, what evidence supported the change, and what remains unclear.
 
+In a live mathematics class, the teacher opens a specific published question for one class. Groups move at their own pace through an initial claim, a reasoned revision and an agreed conclusion. At each stage the math facilitator asks one question. It uses the group's current reasoning to select a course-appropriate prompt. The teacher can answer a help request or pause AI while students continue to reason and write. The group conclusion and each learner's personal submission are separate evidence for the debrief.
+
 Exercise difficulty should move from recognition to production:
 
 | Level | Exercise Type | Example in Research Methods | Example in Mathematics Pedagogy |

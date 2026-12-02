@@ -1,5 +1,7 @@
 "use client";
 
+import { ClassroomLiveEntry } from "./classroom-live-entry";
+
 import { ArrowRight } from "@phosphor-icons/react/dist/ssr/ArrowRight";
 import { BookOpen } from "@phosphor-icons/react/dist/ssr/BookOpen";
 import { ChalkboardTeacher } from "@phosphor-icons/react/dist/ssr/ChalkboardTeacher";
@@ -116,6 +118,7 @@ function createInviteJoinFailure(
 type InviteJoinResponse = {
   membership?: {
     membershipStatus?: string;
+    membershipId?: string;
   };
   error?: string;
   // Store-level refusals (disabled/expired/at-capacity invite codes, snapshot
@@ -133,6 +136,7 @@ type InviteJoinStatus = {
   // The server's own English string, kept only when the reason code was unknown.
   // Rendered collapsed and secondary - evidence, not instruction.
   detail?: string;
+  membershipId?: string;
 };
 
 // Collapsed by default and never part of the sentence the student is asked to
@@ -236,11 +240,23 @@ export function CoursePlazaPage({ inviteParam }: CoursePlazaPageProps = {}) {
   // own status is pending, successful or failed still shows its own message.
   const isBlockedByOtherInviteJoin =
     isInviteJoinInFlight && inviteJoinStatus.state === "idle";
+  const [plazaMemberships, setPlazaMemberships] = useState<StudentClassMembershipItem[]>([]);
+  const [membershipRefresh, setMembershipRefresh] = useState(0);
+  const joinedMembership = (status: InviteJoinStatus) => plazaMemberships.find((item) => item.id === status.membershipId);
+  const approvedInvite = joinedMembership(inviteJoinStatus);
+  const approvedManual = joinedMembership(manualInviteJoinStatus);
+  const membershipMessage = (status: InviteJoinStatus) => {
+    const item = joinedMembership(status);
+    if (item?.membershipStatus === "approved") return locale === "zh-CN" ? "你已加入班级，可以进入课堂。" : "You are in the class. You can enter now.";
+    if (item?.membershipStatus === "rejected") return t.coursePlaza.membershipRejected;
+    if (item?.membershipStatus === "removed") return t.coursePlaza.membershipRemoved;
+    return status.message;
+  };
   const inviteJoinMessage = isBlockedByOtherInviteJoin
     ? locale === "zh-CN"
       ? "另一个加入申请仍在提交中，请稍候。"
       : "Another join request is still in progress. Please wait."
-    : inviteJoinStatus.message;
+    : membershipMessage(inviteJoinStatus);
   const displayedCourses = [...plazaCourses].sort(
     (firstCourse, secondCourse) =>
       courseDisplayOrder[firstCourse.id] - courseDisplayOrder[secondCourse.id],
@@ -249,7 +265,6 @@ export function CoursePlazaPage({ inviteParam }: CoursePlazaPageProps = {}) {
   // who had already joined a real class through an invite code came back here and
   // found no trace of it. A signed-in visitor's own classes now come first, and
   // the samples are demoted to a labelled example row behind them.
-  const [plazaMemberships, setPlazaMemberships] = useState<StudentClassMembershipItem[]>([]);
   const hasPlazaMemberships = plazaMemberships.length > 0;
   const normalizedCourseSearchQuery = courseSearchQuery.trim().toLocaleLowerCase();
   const matchesCourseSearch = (values: Array<string | undefined>) =>
@@ -281,8 +296,16 @@ export function CoursePlazaPage({ inviteParam }: CoursePlazaPageProps = {}) {
     }
 
     let isCancelled = false;
+    let loading = false;
+    let polls = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    const joinedIds = [inviteJoinStatus.membershipId, manualInviteJoinStatus.membershipId].filter(Boolean);
+    let awaitingReview = joinedIds.length > 0;
 
     async function loadPlazaMemberships() {
+      if (loading || isCancelled || document.hidden) return;
+      clearTimeout(timer);
+      loading = true;
       try {
         const response = await fetch("/api/teaching/courses", {
           method: "GET",
@@ -301,18 +324,31 @@ export function CoursePlazaPage({ inviteParam }: CoursePlazaPageProps = {}) {
           return;
         }
 
-        setPlazaMemberships(createStudentClassMembershipItems(body));
+        const memberships = createStudentClassMembershipItems(body);
+        setPlazaMemberships(memberships);
+        awaitingReview = memberships.some(item => item.membershipStatus === "pending-teacher-review")
+          || joinedIds.some(id => !memberships.some(item => item.id === id));
       } catch {
-        // Unreachable server: the samples and the invite box still work.
+        // Keep the last known list while the network recovers.
+      } finally {
+        loading = false;
+        if (!isCancelled && awaitingReview && polls++ < 72) {
+          timer = setTimeout(() => void loadPlazaMemberships(), 5000);
+        }
       }
     }
 
+    const resume = () => { if (awaitingReview || polls === 0) void loadPlazaMemberships(); };
     void loadPlazaMemberships();
-
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("online", resume);
     return () => {
       isCancelled = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("online", resume);
     };
-  }, []);
+  }, [inviteJoinStatus.membershipId, manualInviteJoinStatus.membershipId, membershipRefresh]);
 
   // A response may only write the status of the invite param it was submitted
   // for, and only while that param is still the current one. A superseded
@@ -373,6 +409,7 @@ export function CoursePlazaPage({ inviteParam }: CoursePlazaPageProps = {}) {
       return {
         status: {
           state: "success",
+          membershipId: body.membership.membershipId,
           message: traceId
             ? locale === "zh-CN"
               ? `${baseMessage}追踪编号：${traceId}`
@@ -547,7 +584,11 @@ export function CoursePlazaPage({ inviteParam }: CoursePlazaPageProps = {}) {
               ) : null}
             </div>
             <div className="flex flex-col items-start gap-2">
-              <button
+              {approvedInvite?.membershipStatus === "approved" ? (
+                <Link className="inline-flex min-h-11 items-center rounded-full bg-[var(--accent)] px-5 py-2 font-semibold text-white" href={createStudentMembershipLearningHref(approvedInvite)}>
+                  {locale === "zh-CN" ? "进入获批班级" : "Open approved class"}
+                </Link>
+              ) : <button
                 type="button"
                 disabled={isInviteJoinInFlight}
                 aria-describedby={inviteJoinMessage ? inviteJoinStatusMessageId : undefined}
@@ -561,7 +602,7 @@ export function CoursePlazaPage({ inviteParam }: CoursePlazaPageProps = {}) {
                   : locale === "zh-CN"
                     ? "申请加入班级"
                     : "Request to Join Class"}
-              </button>
+              </button>}
               {inviteJoinRequiresSignIn ? (
                 <Link
                   href={createLoginHandoffHref(createInviteJoinPath(inviteCode))}
@@ -636,13 +677,18 @@ export function CoursePlazaPage({ inviteParam }: CoursePlazaPageProps = {}) {
                 : "border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--foreground)]",
             ].join(" ")}
           >
-            {manualInviteJoinStatus.message}
+            {membershipMessage(manualInviteJoinStatus)}
             <InviteJoinFailureDetail
               detail={manualInviteJoinStatus.detail}
               label={t.auth.technicalDetail}
             />
           </div>
         ) : null}
+        {approvedManual?.membershipStatus === "approved" && (
+          <Link className="mt-2 inline-flex min-h-11 items-center rounded-full bg-[var(--accent)] px-5 font-semibold text-white" href={createStudentMembershipLearningHref(approvedManual)}>
+            {locale === "zh-CN" ? "进入获批班级" : "Open approved class"}
+          </Link>
+        )}
         {inviteJoinRequiresSignIn && manualInviteJoinReturnPath ? (
           <Link
             href={createLoginHandoffHref(manualInviteJoinReturnPath)}
@@ -654,6 +700,12 @@ export function CoursePlazaPage({ inviteParam }: CoursePlazaPageProps = {}) {
         ) : null}
       </section>
 
+      {plazaMemberships.some(item => item.membershipStatus === "pending-teacher-review") ||
+       [inviteJoinStatus, manualInviteJoinStatus].some(status => status.membershipId && !joinedMembership(status)) ? (
+        <button type="button" className="min-h-11 rounded-full border border-[var(--border)] px-4" onClick={() => setMembershipRefresh(value => value + 1)}>
+          {locale === "zh-CN" ? "检查入班进度" : "Check admission status"}
+        </button>
+      ) : null}
       {normalizedCourseSearchQuery && !hasCourseSearchResults ? (
         <section
           role="status"
@@ -731,6 +783,7 @@ export function CoursePlazaPage({ inviteParam }: CoursePlazaPageProps = {}) {
                 {/* Only an approved membership has a workspace to enter. A
                     pending, declined or removed one links nowhere rather than
                     to a 403. */}
+                {membership.membershipStatus === "approved" && <ClassroomLiveEntry courseId={membership.courseId} classId={membership.classId} />}
                 {membership.membershipStatus === "approved" ? (
                   <Link
                     href={createStudentMembershipLearningHref(membership)}

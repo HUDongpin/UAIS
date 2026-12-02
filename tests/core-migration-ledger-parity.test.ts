@@ -26,6 +26,7 @@ describe("core migration ledger parity", () => {
       "0014_classroom_accounts",
       "0015_classroom_chat_retention",
       "0016_classroom_submission_images",
+      "0017_classroom_live",
     ]);
     expect(manifest.every((entry) => /^[a-f0-9]{64}$/.test(entry.checksum))).toBe(
       true,

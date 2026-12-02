@@ -1,7 +1,7 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
-import { ClassroomTeachingWorkspace } from "./classroom-teaching-workspace";
+import { ClassroomTeachingWorkspace, type ClassroomTeacherEntry } from "./classroom-teaching-workspace";
 import {
   clearClassRosterFragment,
   getClassRosterHref,
@@ -38,7 +38,7 @@ import {
 
 
 
-export function TeachingPage() {
+export function TeachingPage({ entry }: { entry?: ClassroomTeacherEntry } = {}) {
   const {
     locale,
     t,
@@ -289,7 +289,7 @@ export function TeachingPage() {
         </section>
       ) : null}
 
-      <ClassroomTeachingWorkspace locale={locale} courses={courseCards.filter((course) => isConfirmedWritableTeacherCourseId(writableCourseIds, course.id))} selectedCourseId={selectedCourseAction?.courseId} onSelectCourse={selectWorkspaceCourse} classesByCourse={courseClasses} membershipsByClass={classMemberships} onNewCourse={() => setIsNewCourseOpen(true)} onNewClass={setNewClassCourseId} onInvite={setSelectedClassInvitation} renderRoster={(classItem) => <button type="button" onClick={() => openSamePageClassRoster(getClassRosterHref(classItem.id))} className="rounded-full border border-[var(--border)] px-4 py-2 text-sm font-semibold">{locale === "zh-CN" ? "查看与审批名单" : "View and review class roster"}</button>} />
+      <ClassroomTeachingWorkspace entry={entry} locale={locale} groupsEnabled={learningChatroomGroupsEnabled} courses={courseCards.filter((course) => isConfirmedWritableTeacherCourseId(writableCourseIds, course.id))} selectedCourseId={selectedCourseAction?.courseId} onSelectCourse={selectWorkspaceCourse} classesByCourse={courseClasses} membershipsByClass={classMemberships} onNewCourse={() => setIsNewCourseOpen(true)} onNewClass={setNewClassCourseId} onInvite={setSelectedClassInvitation} renderRoster={(classItem) => <button type="button" onClick={() => openSamePageClassRoster(getClassRosterHref(classItem.id))} className="rounded-full border border-[var(--border)] px-4 py-2 text-sm font-semibold">{locale === "zh-CN" ? "查看与审批名单" : "View and review class roster"}</button>} />
 
       <details open={rosterFragment} className="rounded-2xl border border-[var(--border)] p-4">
       <summary className="cursor-pointer font-semibold text-[var(--muted)]">{locale === "zh-CN" ? "高级教学工具与课程设置" : "Advanced teaching tools and course settings"}</summary>

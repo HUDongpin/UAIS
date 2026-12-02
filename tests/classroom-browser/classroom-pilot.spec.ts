@@ -1,6 +1,7 @@
 import { test, expect, type APIRequestContext, type BrowserContext, type Page } from "@playwright/test";
 import { resolve } from "node:path";
 import sharp from "sharp";
+import { rehearseLiveMathClass } from "./live-math-rehearsal";
 import {
   fixture, privateContext, checked, api, authenticatedFetch, bindLocalRequest, allCompleted, webLogin, activateHttp, key, learningPath, unitPath, percentile, writeSummary, evidenceDir,
   type InitialCredential, type Timing, type Lesson, type LessonView, type Unit, type Receipt,
@@ -29,6 +30,7 @@ test("classroom pilot from an empty course with thirty students", async ({ brows
   }
   let teacher!: Page, teacherContext!: BrowserContext;
   let courseId = "", classId = "", invite = "", lessons: Lesson[] = [], credentials: InitialCredential[] = [], students: Student[] = [], groups: Group[] = [];
+  const classroomPages = new Map<string, Page>();
   const png = await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="480" height="140"><rect width="480" height="140" fill="white"/><text x="20" y="65" font-size="32" fill="black">S(6) = 7; k^2 + 2k + 1</text></svg>')).png().toBuffer();
   try {
     await phase("teacher creates course and class through the web", async () => {
@@ -106,28 +108,31 @@ test("classroom pilot from an empty course with thirty students", async ({ brows
       await teacher.getByRole("button", { name: "清除本次凭据", exact: true }).click();
       expect(await teacher.getByRole("button", { name: "下载初始凭据", exact: true }).count()).toBe(0);
     });
-    await phase("two browser students set passwords and thirty students request class admission", async () => {
+    await phase("six browser students set passwords and thirty students request class admission", async () => {
       students = await allCompleted(credentials.map(async (credential, index): Promise<Student> => {
-        if (index === 0 || index === 3) {
+        if (index < 6) {
           const context = await privateContext(browser, f.baseUrl, kind => runtimeIssues.push({ kind, phase: summary.phase })); contexts.push(context); const page = await context.newPage();
+          if (index === 1 || index === 4) await page.setViewportSize({ width: 390, height: 844 });
+          classroomPages.set(credential.account, page);
           await webLogin(page, credential.account, credential.initialPassword, `/courses?invite=${invite}`, true);
           await expect(page.getByRole("heading", { name: "设置你的学习账号密码" })).toBeVisible();
           await expect(page.getByLabel("新密码", { exact: true })).toBeVisible();
           const blocked = await authenticatedFetch(context.request,`/api/learning/courses/${courseId}/lessons?classId=${classId}`); expect(blocked.status()).toBe(401);
-          const setup = await api<{ redirectTarget: string }>(context.request, "POST", "/api/auth/first-password", { password: f.studentPassword });
-          await page.goto(setup.redirectTarget);
+          await page.getByLabel("新密码", {exact:true}).fill(f.studentPassword);
+          await page.getByLabel("再次输入新密码", {exact:true}).fill(f.studentPassword);
+          await page.getByRole("button", {name:"设置密码并进入课程"}).click();
           await expect(page.getByRole("button", { name: "申请加入班级", exact: true })).toBeEnabled();
-          return { credential, request: context.request, page, context };
+          return { credential, request: context.request, ...(index === 0 || index === 3 ? { page, context } : {}) };
         }
         const request = bindLocalRequest(await playwright.request.newContext({ baseURL: f.baseUrl }), f.baseUrl); requests.push(request);
         await activateHttp(request, credential, f.studentPassword);
         return { credential, request };
       }));
-      // All thirty accounts are ready before any admission request starts. Two
-      // requests come from actual UI clicks; the other 28 use authenticated HTTP.
+      // All thirty accounts are ready before any admission request starts.
       await allCompleted(students.map(async student => {
-        if (!student.page) { await api(student.request,"POST",`/api/teaching/invite-codes/${invite}/join`,{},timings,"join"); return; }
-        const page = student.page, started = performance.now();
+        const page = classroomPages.get(student.credential.account);
+        if (!page) { await api(student.request,"POST",`/api/teaching/invite-codes/${invite}/join`,{},timings,"join"); return; }
+        const started = performance.now();
         const joined = page.waitForResponse(r => new URL(r.url()).pathname === `/api/teaching/invite-codes/${invite}/join` && r.request().method() === "POST");
         await page.getByRole("button", { name: "申请加入班级", exact: true }).click();
         const response = await joined; timings.push({operation:"join",durationMs:performance.now()-started,status:response.status()});
@@ -145,8 +150,14 @@ test("classroom pilot from an empty course with thirty students", async ({ brows
       const result = await checked<{ approvedCount: number }>(await approved, "approve-roster"); expect(result.approvedCount).toBe(30);
       const groupA = (await api<{ group: Group }>(teacherContext.request,"POST",`/api/teaching/courses/${courseId}/groups`,{classId,groupName:"浏览器检查甲组",members:students.slice(0,3).map(s=>s.credential.account)})).group;
       const groupB = (await api<{ group: Group }>(teacherContext.request,"POST",`/api/teaching/courses/${courseId}/groups`,{classId,groupName:"浏览器检查乙组",members:students.slice(3,6).map(s=>s.credential.account)})).group;
-      groups = [groupA,groupB,...(await api<{ groups: Group[] }>(teacherContext.request, "POST", `/api/teaching/courses/${courseId}/groups/auto-split`, { classId, groupSize: 3 })).groups];
+      await teacher.getByRole("button", {name:"现场课堂",exact:true}).click();
+      const split = teacher.waitForResponse(r => new URL(r.url()).pathname.endsWith("/groups/auto-split") && r.request().method() === "POST");
+      await teacher.getByRole("button", {name:"将本班未分组学生按三人分组",exact:true}).click();
+      groups = [groupA,groupB,...(await checked<{ groups:Group[] }>(await split,"group-classmates")).groups];
       expect(groups).toHaveLength(10);
+    });
+    await phase("live mathematics class follows the teacher and preserves ten group arguments", async () => {
+      summary.liveMathClass = await rehearseLiveMathClass({ teacher, classroomPages, students, groups, courseId, classId, lessons });
     });
     await phase("two browser students select lessons and submit the first task with text and images", async () => {
       for (const student of students.filter(value => value.page)) {
@@ -186,7 +197,8 @@ test("classroom pilot from an empty course with thirty students", async ({ brows
           expect(JSON.stringify(view).includes(`PRIVATE-TEACHER-ONLY-${run}`)).toBe(false);
           const activityId = view.lesson.tasks[0].id;
           await api(student.request,"POST",`/api/learning/activities/${activityId}/formative-attempt`,{ response: { kind:"single-choice", optionId: lesson.position === 1 ? "b" : "even" } },timings,"checkpoint",key());
-          const draft = await api<Receipt>(student.request,"PUT",`/api/learning/activities/${activityId}/submission`,{ contentText:"从 n=0 起，假设 O(k)=k²，再增加 2k+1 得到 (k+1)²。",expectedSubmissionVersionId:null,expectedDraftRevision:0 },timings,"save");
+          const prior = (await api<Unit>(student.request,"GET",unitPath(courseId,lesson.lessonKey,activityId))).submission?.currentVersion;
+          const draft = await api<Receipt>(student.request,"PUT",`/api/learning/activities/${activityId}/submission`,{ contentText:"从 n=0 起，假设 O(k)=k²，再增加 2k+1 得到 (k+1)²。",expectedSubmissionVersionId:prior?.id ?? null,expectedDraftRevision:prior?.draftRevision ?? 0 },timings,"save");
           const clientAttachmentId = key().slice(6); const started = performance.now();
           const response = await authenticatedFetch(student.request,`/api/learning/activities/${activityId}/submission/images`, { method:"POST", multipart: { image: { name:"proof.png",mimeType:"image/png",buffer:png }, expectedSubmissionVersionId:draft.submissionVersionId,expectedDraftRevision:String(draft.revision),clientAttachmentId },timeout:60_000 });
           uploads.push({operation:"upload",durationMs:performance.now()-started,status:response.status()});

@@ -289,7 +289,12 @@ export function createClassroomRecordRetentionStore(options: {
       return transaction(input, true, async (sql, owner, now) => {
         const inserted =
           await sql`INSERT INTO uais_course_record_retention (course_external_id,closed_at,purge_after,updated_at) VALUES (${input.courseId},${now},${classroomRecordPurgeAfter(now)},${now}) ON CONFLICT (course_external_id) DO NOTHING RETURNING course_external_id`;
-        if (inserted.length)
+        if (inserted.length) {
+          await sql`WITH ended AS (
+            UPDATE uais_classroom_live_sessions SET ended_at=${now}
+            WHERE course_external_id=${input.courseId} AND ended_at IS NULL RETURNING id
+          ) UPDATE uais_classroom_live_groups SET host_token=NULL, claimed_at=NULL, host_status='pending'
+            WHERE session_id IN (SELECT id FROM ended) AND host_status='running'`;
           await writeRetentionAudit(
             sql,
             input.courseId,
@@ -297,6 +302,7 @@ export function createClassroomRecordRetentionStore(options: {
             "classroom-record-period-closed",
             { retentionDays: 180, closedAt: now },
           );
+        }
         return readRetentionState(sql, input.courseId, owner.id, now);
       });
     },
@@ -365,6 +371,9 @@ async function readRetentionState(
       'formativeAttempts',(SELECT count(*) FROM uais_formative_attempts WHERE assessment_id IN (SELECT id FROM activities)),
       'learningEvents',(SELECT count(*) FROM uais_learning_events WHERE course_id=${coreCourseId}),
       'chatMessages',(SELECT count(*) FROM uais_learning_chatroom_messages WHERE course_external_id=${courseId}),
+      'classroomSessions',(SELECT count(*) FROM uais_classroom_live_sessions WHERE course_external_id=${courseId}),
+      'classroomGroups',(SELECT count(*) FROM uais_classroom_live_groups g JOIN uais_classroom_live_sessions s ON s.id=g.session_id WHERE s.course_external_id=${courseId}),
+      'classroomMessages',(SELECT count(*) FROM uais_classroom_live_messages m JOIN uais_classroom_live_sessions s ON s.id=m.session_id WHERE s.course_external_id=${courseId} AND m.body IS NOT NULL),
       'liveChatRooms',(SELECT count(*) FROM uais_learning_chatroom_transcript_snapshots s WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(s.database->'transcripts') t WHERE t->>'courseId'=${courseId})),
       'enrollments',(SELECT count(*) FROM uais_enrollments WHERE course_id=${coreCourseId}),
       'learnerProfiles',(SELECT count(*) FROM uais_learner_profiles WHERE course_id=${coreCourseId}),
@@ -375,7 +384,9 @@ async function readRetentionState(
       (SELECT string_agg(id::text||updated_at::text,',' ORDER BY id) FROM submissions),
       (SELECT string_agg(id::text||updated_at::text,',' ORDER BY id) FROM versions),
       (SELECT string_agg(id::text||updated_at::text,',' ORDER BY id) FROM feedback),
-      (SELECT string_agg(id::text||message::text,',' ORDER BY id) FROM uais_learning_chatroom_messages WHERE course_external_id=${courseId})
+      (SELECT string_agg(id::text||message::text,',' ORDER BY id) FROM uais_learning_chatroom_messages WHERE course_external_id=${courseId}),
+      (SELECT string_agg(md5(to_jsonb(g)::text),',' ORDER BY g.session_id,g.group_id) FROM uais_classroom_live_groups g JOIN uais_classroom_live_sessions s ON s.id=g.session_id WHERE s.course_external_id=${courseId}),
+      (SELECT string_agg(md5(to_jsonb(m)::text),',' ORDER BY m.sequence) FROM uais_classroom_live_messages m JOIN uais_classroom_live_sessions s ON s.id=m.session_id WHERE s.course_external_id=${courseId})
     )) AS fingerprint
   `) as Array<{ counts: Record<string, number>; fingerprint: string }>;
   const snapshotRecords = await readSnapshotEvidence(sql, courseId);
@@ -509,6 +520,7 @@ async function deleteClassroomEvidence(
   await sql`DELETE FROM uais_recommendations WHERE course_id=${coreCourseId}`;
   await sql`DELETE FROM uais_enrollments WHERE course_id=${coreCourseId}`;
   await sql`DELETE FROM uais_learning_chatroom_messages WHERE course_external_id=${courseId}`;
+  await sql`DELETE FROM uais_classroom_live_sessions WHERE course_external_id=${courseId}`;
   await sql`DELETE FROM uais_learning_chatroom_transcript_snapshots WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(database->'transcripts') t WHERE t->>'courseId'=${courseId})`;
   await stripSnapshotCourseRecords(
     sql,

@@ -39,6 +39,7 @@ export const LOCAL_CLASSROOM_DB_TEST_FILES = Object.freeze([
   "tests/classroom-submission-images.integration.test.ts",
   "tests/classroom-submission-concurrency.integration.test.ts",
   "tests/classroom-submission-queue-counts.integration.test.ts",
+  "tests/classroom-live-postgres.integration.test.ts",
 ]);
 
 export const LIVE_DB_TEST_CAPABILITY_ENV = Object.freeze({

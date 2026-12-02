@@ -5,6 +5,33 @@ import {
 } from "@/lib/classroom-lessons/route-handlers";
 
 describe("classroom lesson route boundaries", () => {
+  it.each(["natural-numbers", "induction"])("copies the built-in %s lesson into an authorized teacher draft", async (source) => {
+    const importPackage = vi.fn(async () => ({ lessonKey: "new-draft" }));
+    const store = (() => ({ importPackage })) as unknown as typeof import("@/lib/classroom-lessons/store").createClassroomLessonStore;
+    const request = () => new Request("http://localhost/api", {
+      method: "POST", headers: { "content-type": "application/json", "idempotency-key": "lesson-copy" },
+      body: JSON.stringify({ source }),
+    });
+    const context = { params: Promise.resolve({ courseId: "owned" }) };
+    const denied = createTeacherLessonsHandler("import", {
+      teacherAccess: async () => ({ status: "denied", reasonCode: "teacher-app-session-required" }), store,
+    });
+    expect((await denied(request(), context)).status).toBe(401);
+    expect(importPackage).not.toHaveBeenCalled();
+    const copy = createTeacherLessonsHandler("import", {
+      teacherAccess: async () => ({ status: "authorized", teacherAccount: "t", course: { externalId: "owned", title: "Math" }, classes: [], reasonCode: "teacher-dual-session-course-owner" }), store,
+    });
+    const result = await copy(request(), context);
+    expect(result.status).toBe(201);
+    expect(await result.json()).toEqual({ lessonKey: "new-draft" });
+    expect(importPackage).toHaveBeenCalledWith(expect.objectContaining({
+      idempotencyKey: "lesson-copy", package: expect.objectContaining({
+        studentContent: expect.objectContaining({ title: expect.any(String) }),
+        teacherGuide: expect.objectContaining({ answers: expect.arrayContaining([expect.objectContaining({ answer: expect.any(String) })]) }),
+        tasks: [expect.objectContaining({ aiPolicy: "disabled" })],
+      }),
+    }));
+  });
   it("uses the routed Host for same-origin writes when Next uses an internal request URL", async () => {
     const importPackage=vi.fn(async()=>({lessonKey:"lesson-1"}));
     const teacherAccess=async()=>({status:"authorized" as const,teacherAccount:"t",course:{externalId:"c",title:"课程"},classes:[],reasonCode:"teacher-dual-session-course-owner" as const});
