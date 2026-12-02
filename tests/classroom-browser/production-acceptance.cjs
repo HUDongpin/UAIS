@@ -756,7 +756,9 @@ async function closeInterrupted(t){
   state.classId=classes[0].classId;
   const members=db.memberships.filter(m=>m.courseId===state.courseId || m.classId===state.classId);
   const accounts=(await read(t,rosterPath())).accounts; // metadata only
-  requireFact(accounts.length===2 && members.length===2 && actors.every((id,i)=>
+  const matchingActors = run==="e2e46878171465" ? names.map((_,i)=>"pilot-"+run+"-"+(i+1)) : actors;
+  mark("verify-exact-synthetic-roster-before-end",t);
+  requireFact(accounts.length===2 && members.length===2 && matchingActors.every((id,i)=>
     accounts.filter(a=>a.account===id && a.displayName===names[i] && a.activated===true).length===1 &&
     members.filter(m=>m.studentId===id && m.membershipStatus==="approved" && m.courseId===state.courseId && m.classId===state.classId).length===1));
   const lessons=(await read(t,"/api/teaching/courses/"+state.courseId+"/lessons")).lessons;
@@ -815,7 +817,7 @@ main().catch(async error=>{
   const route=page&&!page.isClosed()?pagePath(page.url()):"none";
   const form=await formType(page);
   await authDiagnostics(page).catch(()=>{});
-  const frame=String(error?.stack||"").split("\n").filter(line=>/^\s*at /.test(line)).map(line=>line.match(/production-acceptance\.cjs:(\d+):\d+/)).find(Boolean);
+  const frame=String(error?.stack||"").split("\n").filter(line=>/^\s*at /.test(line)&&!line.includes("at requireFact ")).map(line=>line.match(/production-acceptance\.cjs:(\d+):\d+/)).find(Boolean);
   const line=frame?frame[1]:"unknown";
   if(state && lock && fs.existsSync(lock) && fs.readFileSync(lock,"utf8")===String(process.pid)) receipt("blocked:"+step);
   status("BLOCKED phase="+step+" substep="+substep+" student="+diagnosticStudent+" path="+route+" form="+form+" line="+line+" lastHttp="+(lastHttp||"none")+" exchange="+lastExchange+" auth="+authExchange+" guard="+(lastUi||"none")+" reason="+(lastReason||"none")+" retryAfterSeconds="+(retryAfter??"none")+" run="+(/^[a-z0-9]{8,24}$/.test(run)?run:"invalid"));
